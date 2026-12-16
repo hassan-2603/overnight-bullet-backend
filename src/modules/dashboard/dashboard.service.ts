@@ -2,8 +2,8 @@ import { DashboardSummaryDTO, IndexEngineStatus, IndexSymbol } from '../../share
 import { store } from '../../database/store';
 import { settingsService } from '../settings/settings.service';
 import { executionEngine } from '../execution/execution.engine';
-import { liveBroker, paperBroker } from '../broker/broker.adapter';
-import { marketDataService } from '../market-data/market-data.service';
+import { zebuSessionService } from '../broker/zebu-session.service';
+import { realtimeCandleService } from '../market-data/realtime-candle.service';
 import {
   EXCHANGE_HOLIDAYS,
   getIstParts,
@@ -11,10 +11,9 @@ import {
   isTradingDay,
   nextTradingDay,
 } from '../../common/time';
-import { analyticsService } from '../analytics/analytics.service';
 
 export class DashboardService {
-  public getDashboardSummary(): DashboardSummaryDTO {
+  public async getDashboardSummary(): Promise<DashboardSummaryDTO> {
     const state = store.getState();
     const settings = state.settings;
     const preview = settingsService.computePreview({
@@ -29,20 +28,22 @@ export class DashboardService {
 
     const openPositions = executionEngine.getOpenPositions();
     const ist = getIstParts();
-    const broker = settings.tradingMode === 'LIVE' ? liveBroker : paperBroker;
-    const analytics = analyticsService.computeFullAnalytics();
+    const zebu = await zebuSessionService.getStatus();
 
     const buildIndexStatus = (index: IndexSymbol): IndexEngineStatus => {
       const rt = state.engineStates[index];
       const pos = openPositions.find((p) => p.index === index) || null;
       const pv = index === 'NIFTY' ? preview.nifty : preview.sensex;
+      const liveOpen = realtimeCandleService.getOfficial0915Open(index, ist.dateStr);
+      const liveLtp = realtimeCandleService.getLatestSpotLtp(index);
+
       return {
         index,
         enabled: index === 'NIFTY' ? settings.niftyEnabled : settings.sensexEnabled,
         state: rt.state,
         tradingDate: rt.tradingDate,
-        dayOpen0915: rt.dayOpen0915,
-        close1519: rt.close1519,
+        dayOpen0915: liveOpen ? liveOpen.toNumber() : rt.dayOpen0915,
+        close1519: rt.close1519 ?? (liveLtp ? liveLtp.toNumber() : null),
         signalDirection: rt.signalDirection,
         selectedStrike: rt.selectedStrike,
         selectedExpiry: rt.selectedExpiry,
@@ -61,7 +62,15 @@ export class DashboardService {
       openPositions.reduce((s, p) => s + p.unrealizedPnl, 0).toFixed(2)
     );
 
-    const liveCompletedNet = state.liveTrades.reduce((s, t) => s + t.netPnl, 0);
+    // Dashboard portfolio reflects ACTUAL executed paper/live trades only (not historical backtest report)
+    const executedTrades = state.liveTrades;
+    const executedNetPnl = Number(
+      executedTrades.reduce((s, t) => s + t.netPnl, 0).toFixed(2)
+    );
+    const executedWins = executedTrades.filter((t) => t.netPnl > 0).length;
+    const winRatePct = executedTrades.length
+      ? Number(((executedWins / executedTrades.length) * 100).toFixed(2))
+      : 0;
 
     return {
       tradingMode: settings.tradingMode,
@@ -83,21 +92,21 @@ export class DashboardService {
       portfolio: {
         openPositionsCount: openPositions.length,
         unrealizedPnl,
-        completedTrades: analytics.overall.totalTrades + state.liveTrades.length,
-        totalNetPnl: Number((analytics.overall.totalNetPnl + liveCompletedNet).toFixed(2)),
-        winRatePct: analytics.overall.winRatePct,
+        completedTrades: executedTrades.length,
+        totalNetPnl: executedNetPnl,
+        winRatePct,
         currentEquity: Number((settings.totalCapital + unrealizedPnl).toFixed(2)),
       },
       connections: {
         broker: {
-          connected: broker.isConnected(),
-          provider: broker.providerName,
-          status: broker.isConnected() ? 'CONNECTED' : 'DISCONNECTED',
+          connected: zebu.connected,
+          provider: zebu.connected ? `ZEBU MYNT (${zebu.clientId})` : 'ZEBU MYNT',
+          status: zebu.connected ? 'CONNECTED' : 'DISCONNECTED',
         },
         marketData: {
-          connected: marketDataService.isConnected(),
-          provider: 'FYERS_HISTORICAL_AND_FEED',
-          status: marketDataService.isConnected() ? 'ACTIVE' : 'OFFLINE',
+          connected: zebu.wsConnected,
+          provider: 'NorenWSTP',
+          status: zebu.wsConnected ? 'LIVE' : 'OFFLINE',
         },
         instrumentMaster: {
           synced: Boolean(state.instrumentMasterSyncedAt),

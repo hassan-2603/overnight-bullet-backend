@@ -76,8 +76,13 @@ export function createApp() {
   });
 
   // Dashboard
-  app.get('/api/dashboard/summary', (_req, res) => {
-    res.json(dashboardService.getDashboardSummary());
+  app.get('/api/dashboard/summary', async (_req, res, next) => {
+    try {
+      const summary = await dashboardService.getDashboardSummary();
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Settings
@@ -337,7 +342,7 @@ export function createApp() {
     }
   });
 
-  // Live 1-Minute Market Candles (NIFTY NSE|26000 & SENSEX BSE|1)
+  // Live 1-Minute Market Candles (NIFTY NSE|26000 & SENSEX BSE|1) — strictly real live/TPSeries data only
   app.get('/api/market/live-candles', (req, res) => {
     const index = (String(req.query.index || 'NIFTY').toUpperCase() === 'SENSEX'
       ? 'SENSEX'
@@ -349,57 +354,20 @@ export function createApp() {
     );
     const open0915 = realtimeCandleService.getOfficial0915Open(index, todayDate);
 
-    // If no live Zebu bars yet (e.g. outside market hours or disconnected), provide latest historical session candles
-    let fallbackBars: Array<{
-      time: number;
-      open: number;
-      high: number;
-      low: number;
-      close: number;
-    }> = [];
-    let sessionDate = todayDate;
-
-    if (bars.length === 0) {
-      const trades = store.getRawHistoricalTrades().filter((t) => t.ix === index);
-      const latest = trades[trades.length - 1];
-      if (latest) {
-        sessionDate = latest.d;
-        const rawDay = store.getIndexDayCandles(index, latest.d);
-        if (rawDay) {
-          const baseUtc = new Date(`${latest.d}T09:15:00+05:30`).getTime() / 1000;
-          for (let i = 0; i < rawDay.o.length; i++) {
-            if (rawDay.o[i] == null || rawDay.h[i] == null || rawDay.l[i] == null || rawDay.c[i] == null) {
-              continue;
-            }
-            fallbackBars.push({
-              time: Math.floor(baseUtc + i * 60),
-              open: rawDay.o[i]!,
-              high: rawDay.h[i]!,
-              low: rawDay.l[i]!,
-              close: rawDay.c[i]!,
-            });
-          }
-        }
-      }
-    }
-
     res.json({
       index,
       token: index === 'NIFTY' ? 'NSE|26000' : 'BSE|1',
-      sessionDate,
-      isLiveFeed: bars.length > 0,
-      ltp: ltp ? ltp.toNumber() : fallbackBars[fallbackBars.length - 1]?.close ?? null,
-      official0915Open: open0915 ? open0915.toNumber() : fallbackBars[0]?.open ?? null,
-      candles:
-        bars.length > 0
-          ? bars.map((b) => ({
-              time: b.timeSec,
-              open: b.open.toNumber(),
-              high: b.high.toNumber(),
-              low: b.low.toNumber(),
-              close: b.close.toNumber(),
-            }))
-          : fallbackBars,
+      sessionDate: todayDate,
+      isLiveFeed: bars.length > 0 || ltp !== null,
+      ltp: ltp ? ltp.toNumber() : null,
+      official0915Open: open0915 ? open0915.toNumber() : null,
+      candles: bars.map((b) => ({
+        time: b.timeSec,
+        open: b.open.toNumber(),
+        high: b.high.toNumber(),
+        low: b.low.toNumber(),
+        close: b.close.toNumber(),
+      })),
     });
   });
 

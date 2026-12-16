@@ -9,7 +9,8 @@ import {
 import { store } from '../../database/store';
 import { calculatePositionSizing } from '../strategy/strategy-rules';
 import { marketDataService } from '../market-data/market-data.service';
-import { liveBroker } from '../broker/broker.adapter';
+import { zebuMyntClient } from '../broker/zebu-mynt.client';
+import { norenWstpClient } from '../broker/noren-wstp.client';
 
 export const updateSettingsSchema = z
   .object({
@@ -134,20 +135,22 @@ export class SettingsService {
     checks: Array<{ key: string; label: string; passed: boolean; message: string }>;
   } {
     const state = store.getState();
+    const zebuConnected = zebuMyntClient.isAuthenticated();
+    const wsConnected = norenWstpClient.isConnected();
     const checks = [
       {
         key: 'broker',
-        label: 'Live Broker Connection',
-        passed: liveBroker.isConnected(),
-        message: liveBroker.isConnected()
-          ? 'Broker connected'
-          : 'Live broker adapter is not configured/connected (Paper Trading only)',
+        label: 'Live Zebu MYNT Connection',
+        passed: zebuConnected,
+        message: zebuConnected
+          ? 'Zebu MYNT QuickAuth connected'
+          : 'Connect Zebu MYNT QuickAuth below first',
       },
       {
         key: 'marketData',
-        label: 'Live Market Data Feed',
-        passed: marketDataService.isConnected(),
-        message: marketDataService.isConnected() ? 'Market data active' : 'Market data offline',
+        label: 'Live NorenWSTP Feed',
+        passed: wsConnected,
+        message: wsConnected ? 'NorenWSTP live stream active' : 'NorenWSTP WebSocket offline',
       },
       {
         key: 'instrumentMaster',
