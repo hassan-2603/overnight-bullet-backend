@@ -1,0 +1,268 @@
+import crypto from 'crypto';
+import { z } from 'zod';
+import {
+  AllocationPreview,
+  SizingMode,
+  StrategySettingsDTO,
+  TradingMode,
+} from '../../shared/types';
+import { store } from '../../database/store';
+import { calculatePositionSizing } from '../strategy/strategy-rules';
+import { marketDataService } from '../market-data/market-data.service';
+import { liveBroker } from '../broker/broker.adapter';
+
+export const updateSettingsSchema = z
+  .object({
+    totalCapital: z.number().min(10_000, 'Total capital must be at least ₹10,000').max(1_000_000_000),
+    startingCapital: z.number().min(10_000).max(1_000_000_000).optional(),
+    niftyAllocationPct: z.number().min(0).max(100),
+    sensexAllocationPct: z.number().min(0).max(100),
+    sizingMode: z.enum(['COMPOUNDING', 'FIXED_PREMIUM']),
+    tradingMode: z.enum(['PAPER', 'LIVE']).optional(),
+    liveTradingConfirmed: z.boolean().optional(),
+    niftyEnabled: z.boolean().optional(),
+    sensexEnabled: z.boolean().optional(),
+    brokeragePerLotPerOrder: z.number().min(0).max(500).optional(),
+  })
+  .refine((data) => data.niftyAllocationPct + data.sensexAllocationPct <= 100, {
+    message: 'Combined NIFTY + SENSEX allocation cannot exceed 100%',
+    path: ['sensexAllocationPct'],
+  });
+
+export type UpdateSettingsInput = z.infer<typeof updateSettingsSchema>;
+
+export class SettingsService {
+  public getCurrentSettings(): StrategySettingsDTO {
+    return { ...store.getState().settings };
+  }
+
+  public getVersionHistory() {
+    return store.getState().settingsVersions;
+  }
+
+  public computePreview(input: {
+    totalCapital: number;
+    startingCapital?: number;
+    niftyAllocationPct: number;
+    sensexAllocationPct: number;
+    sizingMode: SizingMode;
+    niftyEnabled?: boolean;
+    sensexEnabled?: boolean;
+  }): AllocationPreview {
+    const state = store.getState();
+    const currentSettings = state.settings;
+    const niftyEnabled = input.niftyEnabled ?? currentSettings.niftyEnabled;
+    const sensexEnabled = input.sensexEnabled ?? currentSettings.sensexEnabled;
+    const startingCapital = input.startingCapital ?? input.totalCapital;
+    const basisCapital =
+      input.sizingMode === 'COMPOUNDING' ? input.totalCapital : startingCapital;
+
+    const niftySamplePrem =
+      state.engineStates.NIFTY.currentOptionPremium ??
+      marketDataService.getSamplePreviewPremium('NIFTY');
+    const sensexSamplePrem =
+      state.engineStates.SENSEX.currentOptionPremium ??
+      marketDataService.getSamplePreviewPremium('SENSEX');
+
+    const niftyAllocPct = niftyEnabled ? input.niftyAllocationPct : 0;
+    const sensexAllocPct = sensexEnabled ? input.sensexAllocationPct : 0;
+
+    const niftySizing = calculatePositionSizing({
+      currentCapital: input.totalCapital,
+      startingCapital,
+      allocationPct: niftyAllocPct,
+      sizingMode: input.sizingMode,
+      optionPremium: niftySamplePrem,
+      lotSize: state.lotSizes.NIFTY,
+    });
+
+    const sensexSizing = calculatePositionSizing({
+      currentCapital: input.totalCapital,
+      startingCapital,
+      allocationPct: sensexAllocPct,
+      sizingMode: input.sizingMode,
+      optionPremium: sensexSamplePrem,
+      lotSize: state.lotSizes.SENSEX,
+    });
+
+    const combinedAllocationAmount = Number(
+      (niftySizing.allocationAmount + sensexSizing.allocationAmount).toFixed(2)
+    );
+    const combinedAllocationPct = Number((niftyAllocPct + sensexAllocPct).toFixed(2));
+    const unusedCapitalAmount = Number(
+      Math.max(0, input.totalCapital - combinedAllocationAmount).toFixed(2)
+    );
+    const unusedCapitalPct = Number(Math.max(0, 100 - combinedAllocationPct).toFixed(2));
+
+    return {
+      totalCapital: input.totalCapital,
+      basisCapital,
+      sizingMode: input.sizingMode,
+      niftyAllocationAmount: niftySizing.allocationAmount,
+      sensexAllocationAmount: sensexSizing.allocationAmount,
+      combinedAllocationAmount,
+      combinedAllocationPct,
+      unusedCapitalAmount,
+      unusedCapitalPct,
+      nifty: {
+        enabled: niftyEnabled,
+        allocationAmount: niftySizing.allocationAmount,
+        lotSize: state.lotSizes.NIFTY,
+        samplePremium: niftySamplePrem,
+        costPerLot: niftySizing.costPerLot,
+        affordableLots: niftySizing.affordableLots,
+        totalQuantity: niftySizing.totalQuantity,
+        estimatedInvested: niftySizing.amountInvested,
+        skipReason: niftyEnabled ? niftySizing.skipReason : 'NIFTY disabled',
+      },
+      sensex: {
+        enabled: sensexEnabled,
+        allocationAmount: sensexSizing.allocationAmount,
+        lotSize: state.lotSizes.SENSEX,
+        samplePremium: sensexSamplePrem,
+        costPerLot: sensexSizing.costPerLot,
+        affordableLots: sensexSizing.affordableLots,
+        totalQuantity: sensexSizing.totalQuantity,
+        estimatedInvested: sensexSizing.amountInvested,
+        skipReason: sensexEnabled ? sensexSizing.skipReason : 'SENSEX disabled',
+      },
+    };
+  }
+
+  public validateLiveTradingEligibility(confirmRequested: boolean): {
+    eligible: boolean;
+    checks: Array<{ key: string; label: string; passed: boolean; message: string }>;
+  } {
+    const state = store.getState();
+    const checks = [
+      {
+        key: 'broker',
+        label: 'Live Broker Connection',
+        passed: liveBroker.isConnected(),
+        message: liveBroker.isConnected()
+          ? 'Broker connected'
+          : 'Live broker adapter is not configured/connected (Paper Trading only)',
+      },
+      {
+        key: 'marketData',
+        label: 'Live Market Data Feed',
+        passed: marketDataService.isConnected(),
+        message: marketDataService.isConnected() ? 'Market data active' : 'Market data offline',
+      },
+      {
+        key: 'instrumentMaster',
+        label: 'Instrument Master Verification',
+        passed: Boolean(state.instrumentMasterSyncedAt) && state.instruments.length > 0,
+        message: state.instrumentMasterSyncedAt
+          ? `Synced (${state.instruments.length} contracts)`
+          : 'Not synced',
+      },
+      {
+        key: 'capitalSettings',
+        label: 'Saved Capital Settings',
+        passed: state.settings.totalCapital >= 10_000,
+        message: `Total capital ₹${state.settings.totalCapital.toLocaleString('en-IN')}`,
+      },
+      {
+        key: 'paperTests',
+        label: 'Paper Trading Verification',
+        passed: state.paperTestsPassed,
+        message: state.paperTestsPassed
+          ? 'Paper trading tests verified'
+          : 'Run paper trading verification before live activation',
+      },
+      {
+        key: 'confirmation',
+        label: 'Explicit User Confirmation',
+        passed: confirmRequested,
+        message: confirmRequested ? 'Explicitly confirmed' : 'Confirmation checkbox required',
+      },
+    ];
+
+    return {
+      eligible: checks.every((c) => c.passed),
+      checks,
+    };
+  }
+
+  public saveSettings(rawInput: unknown): {
+    settings: StrategySettingsDTO;
+    preview: AllocationPreview;
+    version: number;
+  } {
+    const parsed = updateSettingsSchema.parse(rawInput);
+    const state = store.getState();
+    const current = state.settings;
+
+    const requestedMode: TradingMode = parsed.tradingMode ?? current.tradingMode;
+    if (requestedMode === 'LIVE') {
+      const gate = this.validateLiveTradingEligibility(Boolean(parsed.liveTradingConfirmed));
+      if (!gate.eligible) {
+        const failed = gate.checks
+          .filter((c) => !c.passed)
+          .map((c) => `${c.label}: ${c.message}`)
+          .join('; ');
+        throw new Error(`Cannot enable LIVE trading — ${failed}`);
+      }
+    }
+
+    const preview = this.computePreview({
+      totalCapital: parsed.totalCapital,
+      startingCapital: parsed.startingCapital ?? current.startingCapital,
+      niftyAllocationPct: parsed.niftyAllocationPct,
+      sensexAllocationPct: parsed.sensexAllocationPct,
+      sizingMode: parsed.sizingMode,
+      niftyEnabled: parsed.niftyEnabled ?? current.niftyEnabled,
+      sensexEnabled: parsed.sensexEnabled ?? current.sensexEnabled,
+    });
+
+    const nextVersion = current.version + 1;
+    const savedAt = new Date().toISOString();
+
+    const updated: StrategySettingsDTO = {
+      ...current,
+      version: nextVersion,
+      totalCapital: parsed.totalCapital,
+      startingCapital: parsed.startingCapital ?? parsed.totalCapital,
+      niftyAllocationPct: parsed.niftyAllocationPct,
+      sensexAllocationPct: parsed.sensexAllocationPct,
+      sizingMode: parsed.sizingMode,
+      tradingMode: requestedMode,
+      liveTradingConfirmed: requestedMode === 'LIVE' ? Boolean(parsed.liveTradingConfirmed) : false,
+      niftyEnabled: parsed.niftyEnabled ?? current.niftyEnabled,
+      sensexEnabled: parsed.sensexEnabled ?? current.sensexEnabled,
+      brokeragePerLotPerOrder:
+        parsed.brokeragePerLotPerOrder ?? current.brokeragePerLotPerOrder,
+      savedAt,
+    };
+
+    state.settings = updated;
+    state.settingsVersions.unshift({
+      id: crypto.randomUUID(),
+      version: nextVersion,
+      snapshot: { ...updated },
+      preview,
+      savedAt,
+    });
+    store.persist();
+
+    store.addAuditLog(
+      'SETTINGS',
+      'SETTINGS_SAVED',
+      {
+        version: nextVersion,
+        totalCapital: updated.totalCapital,
+        niftyAllocationPct: updated.niftyAllocationPct,
+        sensexAllocationPct: updated.sensexAllocationPct,
+        sizingMode: updated.sizingMode,
+        tradingMode: updated.tradingMode,
+      },
+      'StrategySettings',
+      updated.id
+    );
+
+    return { settings: updated, preview, version: nextVersion };
+  }
+}
+
+export const settingsService = new SettingsService();

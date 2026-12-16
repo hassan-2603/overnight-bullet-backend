@@ -1,0 +1,410 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum IndexSymbol {
+  NIFTY
+  SENSEX
+}
+
+enum OptionType {
+  CE
+  PE
+}
+
+enum TradingMode {
+  PAPER
+  LIVE
+}
+
+enum SizingMode {
+  COMPOUNDING
+  FIXED_PREMIUM
+}
+
+enum ExitReason {
+  PROFIT
+  LOSS
+  STOP_LOSS
+  GAP_DOWN_STOP_LOSS
+  MANUAL
+  EMERGENCY_STOP
+}
+
+enum PositionStatus {
+  OPEN
+  CLOSING
+  CLOSED
+  RECONCILIATION_REQUIRED
+}
+
+enum StrategyState {
+  WAITING
+  SIGNAL_READY
+  CONTRACT_VALIDATED
+  ENTRY_PENDING
+  POSITION_OPEN
+  OVERNIGHT_HOLD
+  EXIT_MONITORING
+  STOP_LOSS_TRIGGERED
+  MANDATORY_EXIT_PENDING
+  EXIT_PENDING
+  CLOSED
+  DAY_COMPLETED
+  RECONCILIATION_REQUIRED
+  ERROR
+}
+
+enum OrderSide {
+  BUY
+  SELL
+}
+
+enum OrderPurpose {
+  ENTRY
+  SL_LMT
+  EXIT
+}
+
+enum OrderSliceStatus {
+  PENDING
+  OPEN
+  TRIGGER_PENDING
+  PARTIAL
+  COMPLETE
+  CANCELED
+  REJECTED
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         String   @default("TRADER")
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+/// Fernet-encrypted Zebu MYNT broker account & session (expires 06:00:00 AM IST)
+model BrokerAccount {
+  id                  Int       @id @default(autoincrement())
+  brokerName          String    @default("ZEBU_MYNT")
+  clientId            String
+  vendorCode          String
+  encryptedPassword   String
+  encryptedApiSecret  String
+  encryptedTotpSecret String?
+  encryptedSession    String?   // Fernet-encrypted {"uid","actid","susertoken"}
+  isConnected         Boolean   @default(false)
+  wsConnected         Boolean   @default(false)
+  lastLoginAt         DateTime?
+  expiresAt           DateTime? // Next 06:00:00 AM IST in UTC
+  lastMarginCash      Decimal?  @db.Decimal(18, 4)
+  lastMarginAvailable Decimal?  @db.Decimal(18, 4)
+  lastError           String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@map("broker_accounts")
+  @@index([updatedAt(sort: Desc), id(sort: Desc)])
+}
+
+model TradingConfig {
+  id                      String      @id @default(cuid())
+  version                 Int         @default(1)
+  totalCapital            Decimal     @db.Decimal(18, 4)
+  startingCapital         Decimal     @db.Decimal(18, 4)
+  niftyAllocationPct      Decimal     @db.Decimal(18, 4) @default(20.0000)
+  sensexAllocationPct     Decimal     @db.Decimal(18, 4) @default(20.0000)
+  sizingMode              SizingMode  @default(COMPOUNDING)
+  tradingMode             TradingMode @default(PAPER)
+  liveTradingConfirmed    Boolean     @default(false)
+  niftyEnabled            Boolean     @default(true)
+  sensexEnabled           Boolean     @default(true)
+  entryLimitBufferPct     Decimal     @db.Decimal(18, 4) @default(2.0000)
+  evaluationTimeIst       String      @default("15:20")
+  referenceOpenTimeIst    String      @default("09:15")
+  referenceCloseTimeIst   String      @default("15:19")
+  niftyStrikeStep         Int         @default(50)
+  sensexStrikeStep        Int         @default(100)
+  stopLossPct             Decimal     @db.Decimal(18, 4) @default(30.0000)
+  slActivationTimeIst     String      @default("09:15")
+  gapDownExitTimeIst      String      @default("09:15")
+  mandatoryExitTimeIst    String      @default("09:16")
+  brokeragePerLotPerOrder Decimal     @db.Decimal(18, 4) @default(20.0000)
+  sttSellPct              Decimal     @db.Decimal(18, 6) @default(0.001000)
+  nseExchangeChargePct    Decimal     @db.Decimal(18, 7) @default(0.0003503)
+  bseExchangeChargePct    Decimal     @db.Decimal(18, 7) @default(0.0003250)
+  sebiChargePct           Decimal     @db.Decimal(18, 7) @default(0.0000010)
+  stampDutyBuyPct         Decimal     @db.Decimal(18, 6) @default(0.000030)
+  gstPct                  Decimal     @db.Decimal(18, 4) @default(0.1800)
+  timezone                String      @default("Asia/Kolkata")
+  savedAt                 DateTime    @default(now())
+  updatedAt               DateTime    @updatedAt
+}
+
+model SettingsVersion {
+  id           String   @id @default(cuid())
+  version      Int      @unique
+  snapshotJson Json
+  previewJson  Json
+  savedAt      DateTime @default(now())
+}
+
+model TradingSession {
+  id                  String        @id @default(cuid())
+  tradingDate         String
+  index               IndexSymbol
+  state               StrategyState @default(WAITING)
+  mode                TradingMode   @default(PAPER)
+  openingReference    Decimal?      @db.Decimal(18, 4) // Official 09:15 AM IST candle open ONLY
+  close1519           Decimal?      @db.Decimal(18, 4)
+  signalDirection     OptionType?
+  selectedStrike      Int?
+  selectedExpiry      String?
+  contractSymbol      String?
+  exchange            String?
+  token               String?
+  lockedAvailableMargin Decimal?    @db.Decimal(18, 4)
+  allocatedCapital    Decimal?      @db.Decimal(18, 4)
+  realizedPnl         Decimal       @db.Decimal(18, 4) @default(0.0000)
+  unrealizedPnl       Decimal       @db.Decimal(18, 4) @default(0.0000)
+  lastError           String?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  positions           Position[]
+
+  @@unique([tradingDate, index])
+  @@index([tradingDate])
+}
+
+model Position {
+  id                  String         @id @default(cuid())
+  idempotencyKey      String         @unique
+  sessionId           String?
+  session             TradingSession? @relation(fields: [sessionId], references: [id])
+  index               IndexSymbol
+  exchange            String         // NFO | BFO
+  token               String         // Broker exchange token
+  contractSymbol      String         // Broker tsym
+  displayName         String?
+  optionType          OptionType
+  strike              Int
+  expiryDate          String
+  entryDate           String
+  entryTimeIst        String         @default("15:20")
+  entryPremium        Decimal        @db.Decimal(18, 4)
+  originalStopLoss    Decimal        @db.Decimal(18, 4)
+  activeStopLoss      Decimal        @db.Decimal(18, 4)
+  currentLtp          Decimal        @db.Decimal(18, 4)
+  lots                Int
+  lotSize             Int
+  freezeQty           Int            @default(1000)
+  tickSize            Decimal        @db.Decimal(18, 4) @default(0.0500)
+  quantity            Int
+  openQuantity        Int
+  slCoveredQty        Int            @default(0)
+  status              PositionStatus @default(OPEN)
+  strategyState       StrategyState  @default(OVERNIGHT_HOLD)
+  mode                TradingMode    @default(PAPER)
+  slActive            Boolean        @default(false)
+  dayOpenPrice        Decimal        @db.Decimal(18, 4)
+  indexSpotPrice      Decimal        @db.Decimal(18, 4)
+  unrealizedPnl       Decimal        @db.Decimal(18, 4) @default(0.0000)
+  unrealizedPnlPct    Decimal        @db.Decimal(18, 4) @default(0.0000)
+  nextScheduledAction String         @default("Hold overnight")
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  orderSlices         OrderSlice[]
+  tradeRecord         TradeRecord?
+  stopLossEvents      StopLossEvent[]
+
+  @@index([index, status])
+  @@index([exchange, token, status])
+}
+
+model OrderSlice {
+  id             String           @id @default(cuid())
+  idempotencyKey String           @unique
+  positionId     String?
+  position       Position?        @relation(fields: [positionId], references: [id])
+  brokerOrderId  String?          @unique
+  index          IndexSymbol
+  exchange       String           // NFO | BFO
+  contractSymbol String
+  token          String
+  side           OrderSide
+  purpose        OrderPurpose
+  priceType      String           // LMT | SL-LMT | MKT
+  productType    String           @default("M") // NRML
+  quantity       Int
+  filledQuantity Int              @default(0)
+  lots           Int
+  lotSize        Int
+  limitPrice     Decimal?         @db.Decimal(18, 4)
+  triggerPrice   Decimal?         @db.Decimal(18, 4)
+  averagePrice   Decimal?         @db.Decimal(18, 4)
+  status         OrderSliceStatus @default(PENDING)
+  mode           TradingMode      @default(PAPER)
+  rejectionReason String?
+  attemptNumber  Int              @default(1)
+  submittedAt    DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([positionId, purpose, status])
+  @@index([brokerOrderId])
+}
+
+model StopLossEvent {
+  id              String   @id @default(cuid())
+  positionId      String
+  position        Position @relation(fields: [positionId], references: [id])
+  eventType       String   // ACTIVATED, SL_LMT_PLACED, SL_LMT_MODIFIED, GAP_DOWN_TRIGGERED, INTRAMINUTE_TRIGGERED, CANCELLED
+  triggerPremium  Decimal  @db.Decimal(18, 4)
+  observedPremium Decimal  @db.Decimal(18, 4)
+  eventTimeIst    String
+  occurredAtUtc   DateTime @default(now())
+  notes           String?
+}
+
+model TradeRecord {
+  id                    String      @id @default(cuid())
+  positionId            String?     @unique
+  position              Position?   @relation(fields: [positionId], references: [id])
+  tradingDate           String
+  exitDate              String
+  index                 IndexSymbol
+  expiryDate            String
+  signalTimeIst         String      @default("15:19")
+  entryTimeIst          String      @default("15:20")
+  exitTimeIst           String
+  dayOpenPrice          Decimal     @db.Decimal(18, 4)
+  indexSpotPrice        Decimal     @db.Decimal(18, 4)
+  optionContract        String
+  optionType            OptionType
+  strike                Int
+  buyingPremium         Decimal     @db.Decimal(18, 4)
+  sellingPremium        Decimal     @db.Decimal(18, 4)
+  stopLossPremium       Decimal     @db.Decimal(18, 4)
+  exitReason            ExitReason
+  optionPoints          Decimal     @db.Decimal(18, 4)
+  highestIndexPrice     Decimal?    @db.Decimal(18, 4)
+  deepestIndexPrice     Decimal?    @db.Decimal(18, 4)
+  timeHighestReached    String?
+  timeDeepestReached    String?
+  pnlPerLot             Decimal     @db.Decimal(18, 4)
+  lots                  Int
+  lotSize               Int
+  totalQuantity         Int
+  amountInvested        Decimal     @db.Decimal(18, 4)
+  grossPnl              Decimal     @db.Decimal(18, 4)
+  totalBrokerage        Decimal     @db.Decimal(18, 4)
+  totalStatutoryCharges Decimal     @db.Decimal(18, 4)
+  totalCharges          Decimal     @db.Decimal(18, 4)
+  netPnl                Decimal     @db.Decimal(18, 4)
+  returnPct             Decimal     @db.Decimal(18, 4)
+  capitalAfterTrade     Decimal     @db.Decimal(18, 4)
+  executionSource       String      @default("HISTORICAL_REPORT") // HISTORICAL_REPORT | PAPER | LIVE
+  dataStatus            String      @default("COMPLETE")
+  createdAt             DateTime    @default(now())
+
+  @@unique([index, tradingDate, optionContract, executionSource])
+  @@index([tradingDate])
+  @@index([exitDate])
+  @@index([index])
+}
+
+model Candle {
+  id           String      @id @default(cuid())
+  index        IndexSymbol
+  exchange     String      // NSE | BSE
+  token        String      // 26000 | 1
+  tradingDate  String
+  minuteIndex  Int         // 0 = 09:15 .. 374 = 15:29
+  timeIst      String
+  timestampUtc DateTime
+  open         Decimal     @db.Decimal(18, 4)
+  high         Decimal     @db.Decimal(18, 4)
+  low          Decimal     @db.Decimal(18, 4)
+  close        Decimal     @db.Decimal(18, 4)
+  volume       Decimal     @db.Decimal(18, 4) @default(0.0000)
+  source       String      @default("zebu_tpseries")
+  createdAt    DateTime    @default(now())
+
+  @@unique([index, tradingDate, minuteIndex])
+  @@index([index, tradingDate])
+}
+
+model InstrumentMaster {
+  id            String      @id @default(cuid())
+  index         IndexSymbol
+  exchange      String      // NFO | BFO
+  symbol        String      @unique
+  displayName   String?
+  token         String
+  optionType    OptionType
+  strike        Int
+  expiryDate    String
+  lotSize       Int
+  freezeQty     Int         @default(1000)
+  tickSize      Decimal     @db.Decimal(18, 4) @default(0.0500)
+  isActive      Boolean     @default(true)
+  syncedAt      DateTime    @default(now())
+
+  @@index([index, expiryDate, strike, optionType])
+}
+
+model ExpiryCalendar {
+  id             String      @id @default(cuid())
+  index          IndexSymbol
+  expiryDate     String
+  isWeekly       Boolean     @default(true)
+  isHolidayShift Boolean     @default(false)
+  createdAt      DateTime    @default(now())
+
+  @@unique([index, expiryDate])
+}
+
+model BacktestSession {
+  id                  String      @id @default(cuid())
+  name                String
+  startingCapital     Decimal     @db.Decimal(18, 4)
+  sizingMode          SizingMode
+  niftyAllocationPct  Decimal     @db.Decimal(18, 4)
+  sensexAllocationPct Decimal     @db.Decimal(18, 4)
+  indexFilter         String      @default("BOTH")
+  startDate           String?
+  endDate             String?
+  finalCapital        Decimal     @db.Decimal(18, 4)
+  totalReturnPct      Decimal     @db.Decimal(18, 4)
+  maxDrawdownPct      Decimal     @db.Decimal(18, 4)
+  totalTrades         Int
+  winRatePct          Decimal     @db.Decimal(18, 4)
+  summaryJson         Json
+  createdAt           DateTime    @default(now())
+}
+
+model ExecutionLog {
+  id         String   @id @default(cuid())
+  level      String   @default("INFO") // INFO | WARN | ERROR
+  category   String   // AUTH, WS, ORDER, SL_LMT, SAFE_EXIT, RECONCILE, CANDLE, SETTINGS
+  action     String
+  entityType String?
+  entityId   String?
+  message    String
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([category, createdAt(sort: Desc)])
+}

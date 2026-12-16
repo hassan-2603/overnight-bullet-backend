@@ -1,0 +1,282 @@
+import Decimal from 'decimal.js';
+import { prisma } from '../../database/prisma';
+import {
+  computeNext0600IstUtc,
+  fernetDecrypt,
+  fernetEncrypt,
+} from './fernet.crypto';
+import {
+  ZebuMarginLimits,
+  ZebuMyntClient,
+  ZebuQuickAuthInput,
+  ZebuSession,
+  zebuMyntClient,
+} from './zebu-mynt.client';
+import { NorenWstpClient, norenWstpClient } from './noren-wstp.client';
+
+export interface ZebuConnectionStatus {
+  connected: boolean;
+  wsConnected: boolean;
+  clientId: string | null;
+  vendorCode: string | null;
+  expiresAtUtc: string | null;
+  lastLoginAtUtc: string | null;
+  availableMargin: number | null;
+  cash: number | null;
+  lastError: string | null;
+}
+
+/**
+ * Manages Fernet-encrypted Zebu MYNT credentials & sessions in PostgreSQL `broker_accounts`.
+ * - Zero secrets ever sent to frontend or localStorage.
+ * - Always queries ORDER BY updated_at DESC, id DESC LIMIT 1.
+ * - Session expires at next 06:00:00 AM IST (UTC).
+ * - Auto-restores unexpired sessions on backend startup without re-calling QuickAuth.
+ */
+export class ZebuSessionService {
+  private readonly rest: ZebuMyntClient;
+  private readonly ws: NorenWstpClient;
+  private activeExpiresAt: Date | null = null;
+  private activeAccountId: number | null = null;
+
+  constructor(rest: ZebuMyntClient = zebuMyntClient, ws: NorenWstpClient = norenWstpClient) {
+    this.rest = rest;
+    this.ws = ws;
+  }
+
+  public async getLatestAccount() {
+    return prisma.brokerAccount.findFirst({
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+    });
+  }
+
+  public async connectWithQuickAuth(input: ZebuQuickAuthInput): Promise<{
+    session: ZebuSession;
+    expiresAt: Date;
+    limits: ZebuMarginLimits | null;
+  }> {
+    const session = await this.rest.quickAuth(input);
+    const now = new Date();
+    const expiresAt = computeNext0600IstUtc(now);
+
+    const encryptedPassword = fernetEncrypt(input.password);
+    const encryptedApiSecret = fernetEncrypt(input.apiSecret);
+    const encryptedTotpSecret =
+      !/^\d{6}$/.test(input.totpOrSecret.trim())
+        ? fernetEncrypt(input.totpOrSecret.trim())
+        : null;
+    const encryptedSession = fernetEncrypt(JSON.stringify(session));
+
+    let limits: ZebuMarginLimits | null = null;
+    try {
+      limits = await this.rest.getLimits();
+    } catch {
+      limits = null;
+    }
+
+    const account = await prisma.brokerAccount.create({
+      data: {
+        brokerName: 'ZEBU_MYNT',
+        clientId: input.clientId.trim(),
+        vendorCode: input.vendorCode.trim(),
+        encryptedPassword,
+        encryptedApiSecret,
+        encryptedTotpSecret,
+        encryptedSession,
+        isConnected: true,
+        wsConnected: false,
+        lastLoginAt: now,
+        expiresAt,
+        lastMarginCash: limits ? limits.cash.toFixed(4) : null,
+        lastMarginAvailable: limits ? limits.availableMargin.toFixed(4) : null,
+        lastError: null,
+      },
+    });
+
+    this.activeAccountId = account.id;
+    this.activeExpiresAt = expiresAt;
+    this.ws.connect(session);
+
+    await prisma.executionLog.create({
+      data: {
+        level: 'INFO',
+        category: 'AUTH',
+        action: 'ZEBU_QUICKAUTH_CONNECTED',
+        entityType: 'BrokerAccount',
+        entityId: String(account.id),
+        message: `Connected Zebu MYNT (${session.uid}), expires ${expiresAt.toISOString()}`,
+        details: {
+          uid: session.uid,
+          expiresAtUtc: expiresAt.toISOString(),
+          availableMargin: limits ? limits.availableMargin.toFixed(4) : null,
+        },
+      },
+    });
+
+    return { session, expiresAt, limits };
+  }
+
+  /**
+   * Auto-restores an unexpired Fernet session from PostgreSQL on startup without re-calling QuickAuth.
+   */
+  public async restoreSessionOnStartup(): Promise<boolean> {
+    const account = await this.getLatestAccount();
+    if (!account || !account.isConnected || !account.encryptedSession || !account.expiresAt) {
+      return false;
+    }
+    if (new Date() >= account.expiresAt) {
+      await this.markDisconnected(account.id, 'Session expired at 06:00 AM IST boundary');
+      return false;
+    }
+
+    try {
+      const session = JSON.parse(fernetDecrypt(account.encryptedSession)) as ZebuSession;
+      this.rest.setSession(session);
+      this.activeAccountId = account.id;
+      this.activeExpiresAt = account.expiresAt;
+      this.ws.connect(session);
+      return true;
+    } catch (err) {
+      await this.markDisconnected(
+        account.id,
+        `Failed to decrypt stored session: ${(err as Error).message}`
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Enforces automatic 06:00:00 AM IST session expiry (called by 1-second server clock).
+   */
+  public async enforceExpiryIfNeeded(now: Date = new Date()): Promise<boolean> {
+    if (!this.activeExpiresAt || !this.activeAccountId) return false;
+    if (now >= this.activeExpiresAt) {
+      const id = this.activeAccountId;
+      await this.disconnect('Auto-disconnected at 06:00:00 AM IST session expiry', id);
+      return true;
+    }
+    return false;
+  }
+
+  public async disconnect(reason = 'User disconnected', accountId?: number): Promise<void> {
+    this.ws.disconnect();
+    try {
+      await this.rest.logout();
+    } catch {
+      this.rest.setSession(null);
+    }
+    const id = accountId ?? this.activeAccountId;
+    this.activeAccountId = null;
+    this.activeExpiresAt = null;
+    if (id) {
+      await this.markDisconnected(id, reason);
+    }
+  }
+
+  private async markDisconnected(accountId: number, reason: string): Promise<void> {
+    await prisma.brokerAccount.update({
+      where: { id: accountId },
+      data: {
+        isConnected: false,
+        wsConnected: false,
+        lastError: reason,
+      },
+    });
+  }
+
+  public async updateWsStatus(wsConnected: boolean): Promise<void> {
+    if (!this.activeAccountId) return;
+    await prisma.brokerAccount.update({
+      where: { id: this.activeAccountId },
+      data: { wsConnected },
+    });
+  }
+
+  /**
+   * Morning ₹0 BOD Guard:
+   * Fetches live /Limits margin strictly via Decimal.
+   * Rejects locking/enabling a live session if availableMargin <= 0.
+   * Auto-refreshes any earlier ₹0 TradingSession snapshot once margin loads.
+   */
+  public async verifyLiveAvailableMargin(tradingDate?: string): Promise<ZebuMarginLimits> {
+    const limits = await this.rest.getLimits();
+    if (this.activeAccountId) {
+      await prisma.brokerAccount.update({
+        where: { id: this.activeAccountId },
+        data: {
+          lastMarginCash: limits.cash.toFixed(4),
+          lastMarginAvailable: limits.availableMargin.toFixed(4),
+        },
+      });
+    }
+
+    if (limits.availableMargin.lte(0)) {
+      throw new Error(
+        `Morning BOD margin guard: live availableMargin is ₹${limits.availableMargin.toFixed(2)} (<= ₹0). Wait for Zebu's 08:45 AM BOD margin file before locking a live session.`
+      );
+    }
+
+    // Auto-refresh any earlier ₹0 session snapshot for today once margin loads
+    if (tradingDate) {
+      await prisma.tradingSession.updateMany({
+        where: {
+          tradingDate,
+          OR: [
+            { lockedAvailableMargin: null },
+            { lockedAvailableMargin: { lte: new Decimal(0).toFixed(4) } },
+          ],
+        },
+        data: {
+          lockedAvailableMargin: limits.availableMargin.toFixed(4),
+        },
+      });
+    }
+
+    return limits;
+  }
+
+  public async getStatus(): Promise<ZebuConnectionStatus> {
+    try {
+      const account = await this.getLatestAccount();
+      if (!account) {
+        return {
+          connected: false,
+          wsConnected: false,
+          clientId: null,
+          vendorCode: null,
+          expiresAtUtc: null,
+          lastLoginAtUtc: null,
+          availableMargin: null,
+          cash: null,
+          lastError: null,
+        };
+      }
+      const expired = account.expiresAt ? new Date() >= account.expiresAt : true;
+      return {
+        connected: account.isConnected && !expired && this.rest.isAuthenticated(),
+        wsConnected: this.ws.isConnected(),
+        clientId: account.clientId,
+        vendorCode: account.vendorCode,
+        expiresAtUtc: account.expiresAt ? account.expiresAt.toISOString() : null,
+        lastLoginAtUtc: account.lastLoginAt ? account.lastLoginAt.toISOString() : null,
+        availableMargin: account.lastMarginAvailable ? Number(account.lastMarginAvailable) : null,
+        cash: account.lastMarginCash ? Number(account.lastMarginCash) : null,
+        lastError: account.lastError,
+      };
+    } catch (err) {
+      return {
+        connected: false,
+        wsConnected: false,
+        clientId: null,
+        vendorCode: null,
+        expiresAtUtc: null,
+        lastLoginAtUtc: null,
+        availableMargin: null,
+        cash: null,
+        lastError: (err as Error).message,
+      };
+    }
+  }
+}
+
+export const zebuSessionService = new ZebuSessionService();
