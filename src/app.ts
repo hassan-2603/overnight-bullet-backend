@@ -85,6 +85,11 @@ export function createApp() {
     }
   });
 
+  app.get('/api/dashboard/trade-calendar', (req, res) => {
+    const month = req.query.month ? String(req.query.month) : undefined;
+    res.json(dashboardService.getTradeCalendar(month));
+  });
+
   // Settings
   app.get('/api/settings', (_req, res) => {
     const settings = settingsService.getCurrentSettings();

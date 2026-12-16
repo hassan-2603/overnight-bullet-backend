@@ -1,9 +1,9 @@
 import { DashboardSummaryDTO, IndexEngineStatus, IndexSymbol } from '../../shared/types';
 import { store } from '../../database/store';
-import { settingsService } from '../settings/settings.service';
 import { executionEngine } from '../execution/execution.engine';
 import { zebuSessionService } from '../broker/zebu-session.service';
 import { realtimeCandleService } from '../market-data/realtime-candle.service';
+import { calculatePositionSizing } from '../strategy/strategy-rules';
 import {
   EXCHANGE_HOLIDAYS,
   getIstParts,
@@ -16,45 +16,75 @@ export class DashboardService {
   public async getDashboardSummary(): Promise<DashboardSummaryDTO> {
     const state = store.getState();
     const settings = state.settings;
-    const preview = settingsService.computePreview({
-      totalCapital: settings.totalCapital,
-      startingCapital: settings.startingCapital,
-      niftyAllocationPct: settings.niftyAllocationPct,
-      sensexAllocationPct: settings.sensexAllocationPct,
-      sizingMode: settings.sizingMode,
-      niftyEnabled: settings.niftyEnabled,
-      sensexEnabled: settings.sensexEnabled,
-    });
-
     const openPositions = executionEngine.getOpenPositions();
     const ist = getIstParts();
     const zebu = await zebuSessionService.getStatus();
 
+    // Dashboard uses ONLY real live Zebu margin once connected (0 when disconnected — no fake defaults)
+    const liveMargin =
+      zebu.connected && zebu.availableMargin != null
+        ? zebu.availableMargin
+        : zebu.connected
+        ? settings.totalCapital
+        : 0;
+
+    const niftyAllocAmt =
+      zebu.connected && settings.niftyEnabled
+        ? Number(((liveMargin * settings.niftyAllocationPct) / 100).toFixed(2))
+        : 0;
+    const sensexAllocAmt =
+      zebu.connected && settings.sensexEnabled
+        ? Number(((liveMargin * settings.sensexAllocationPct) / 100).toFixed(2))
+        : 0;
+    const combinedAllocAmt = Number((niftyAllocAmt + sensexAllocAmt).toFixed(2));
+    const unusedCapitalAmt = Number(Math.max(0, liveMargin - combinedAllocAmt).toFixed(2));
+
     const buildIndexStatus = (index: IndexSymbol): IndexEngineStatus => {
       const rt = state.engineStates[index];
       const pos = openPositions.find((p) => p.index === index) || null;
-      const pv = index === 'NIFTY' ? preview.nifty : preview.sensex;
-      const liveOpen = realtimeCandleService.getOfficial0915Open(index, ist.dateStr);
-      const liveLtp = realtimeCandleService.getLatestSpotLtp(index);
+      const allocAmt = index === 'NIFTY' ? niftyAllocAmt : sensexAllocAmt;
+      const allocPct =
+        index === 'NIFTY' ? settings.niftyAllocationPct : settings.sensexAllocationPct;
+      const lotSize = state.lotSizes[index];
+
+      // Strictly live market data only (never historical Strategy_Report.html premiums)
+      const liveOpen = zebu.connected
+        ? realtimeCandleService.getOfficial0915Open(index, ist.dateStr)
+        : null;
+      const liveLtp = zebu.connected ? realtimeCandleService.getLatestSpotLtp(index) : null;
+      const liveOptPrem = zebu.connected ? rt.currentOptionPremium : null;
+
+      let affordableLots = 0;
+      if (zebu.connected && liveOptPrem != null && liveOptPrem > 0 && liveMargin > 0) {
+        const sizing = calculatePositionSizing({
+          currentCapital: liveMargin,
+          startingCapital: liveMargin,
+          allocationPct: allocPct,
+          sizingMode: settings.sizingMode,
+          optionPremium: liveOptPrem,
+          lotSize,
+        });
+        affordableLots = sizing.affordableLots;
+      }
 
       return {
         index,
         enabled: index === 'NIFTY' ? settings.niftyEnabled : settings.sensexEnabled,
-        state: rt.state,
-        tradingDate: rt.tradingDate,
-        dayOpen0915: liveOpen ? liveOpen.toNumber() : rt.dayOpen0915,
-        close1519: rt.close1519 ?? (liveLtp ? liveLtp.toNumber() : null),
-        signalDirection: rt.signalDirection,
-        selectedStrike: rt.selectedStrike,
-        selectedExpiry: rt.selectedExpiry,
-        contractSymbol: rt.contractSymbol,
-        lotSize: state.lotSizes[index],
-        currentOptionPremium: rt.currentOptionPremium,
-        allocationAmount: pv.allocationAmount,
-        affordableLots: pv.affordableLots,
+        state: zebu.connected ? rt.state : 'WAITING',
+        tradingDate: ist.dateStr,
+        dayOpen0915: liveOpen ? liveOpen.toNumber() : null,
+        close1519: zebu.connected ? rt.close1519 ?? (liveLtp ? liveLtp.toNumber() : null) : null,
+        signalDirection: zebu.connected ? rt.signalDirection : null,
+        selectedStrike: zebu.connected ? rt.selectedStrike : null,
+        selectedExpiry: zebu.connected ? rt.selectedExpiry : null,
+        contractSymbol: zebu.connected ? rt.contractSymbol : null,
+        lotSize,
+        currentOptionPremium: liveOptPrem,
+        allocationAmount: allocAmt,
+        affordableLots,
         position: pos,
         lastUpdatedUtc: rt.lastUpdatedUtc,
-        lastError: rt.lastError,
+        lastError: zebu.connected ? rt.lastError : null,
       };
     };
 
@@ -62,8 +92,10 @@ export class DashboardService {
       openPositions.reduce((s, p) => s + p.unrealizedPnl, 0).toFixed(2)
     );
 
-    // Dashboard portfolio reflects ACTUAL executed paper/live trades only (not historical backtest report)
-    const executedTrades = state.liveTrades;
+    // Strictly real executed trades only (NEVER historical report trades)
+    const executedTrades = state.liveTrades.filter(
+      (t) => t.executionSource === 'LIVE' || t.executionSource === 'PAPER'
+    );
     const executedNetPnl = Number(
       executedTrades.reduce((s, t) => s + t.netPnl, 0).toFixed(2)
     );
@@ -78,11 +110,11 @@ export class DashboardService {
       serverTimeIst: `${ist.dateStr} ${ist.timeStr} IST`,
       nextScheduledEvent: getNextScheduledEvent(),
       capital: {
-        totalCapital: settings.totalCapital,
-        niftyAllocation: preview.niftyAllocationAmount,
-        sensexAllocation: preview.sensexAllocationAmount,
-        combinedAllocation: preview.combinedAllocationAmount,
-        unusedCapital: preview.unusedCapitalAmount,
+        totalCapital: liveMargin,
+        niftyAllocation: niftyAllocAmt,
+        sensexAllocation: sensexAllocAmt,
+        combinedAllocation: combinedAllocAmt,
+        unusedCapital: unusedCapitalAmt,
         sizingMode: settings.sizingMode,
       },
       indices: {
@@ -95,7 +127,7 @@ export class DashboardService {
         completedTrades: executedTrades.length,
         totalNetPnl: executedNetPnl,
         winRatePct,
-        currentEquity: Number((settings.totalCapital + unrealizedPnl).toFixed(2)),
+        currentEquity: Number((liveMargin + unrealizedPnl).toFixed(2)),
       },
       connections: {
         broker: {
@@ -109,9 +141,9 @@ export class DashboardService {
           status: zebu.wsConnected ? 'LIVE' : 'OFFLINE',
         },
         instrumentMaster: {
-          synced: Boolean(state.instrumentMasterSyncedAt),
-          lastSyncedUtc: state.instrumentMasterSyncedAt,
-          count: state.instruments.length,
+          synced: zebu.connected && Boolean(state.instrumentMasterSyncedAt),
+          lastSyncedUtc: zebu.connected ? state.instrumentMasterSyncedAt : null,
+          count: zebu.connected ? state.instruments.length : 0,
         },
         exchangeCalendar: {
           isTradingDay: isTradingDay(ist.dateStr),
@@ -119,6 +151,61 @@ export class DashboardService {
           holidayName: EXCHANGE_HOLIDAYS[ist.dateStr] || null,
         },
       },
+    };
+  }
+
+  /**
+   * Date-wise calendar aggregation of REAL executed trades (LIVE & PAPER only — excludes HISTORICAL_REPORT).
+   */
+  public getTradeCalendar(month?: string) {
+    const state = store.getState();
+    const realTrades = state.liveTrades.filter(
+      (t) => t.executionSource === 'LIVE' || t.executionSource === 'PAPER'
+    );
+    const filtered = month
+      ? realTrades.filter((t) => t.tradingDate.startsWith(month) || t.exitDate.startsWith(month))
+      : realTrades;
+
+    const byDate = new Map<
+      string,
+      {
+        date: string;
+        tradesCount: number;
+        wins: number;
+        losses: number;
+        netPnl: number;
+        grossPnl: number;
+        totalCharges: number;
+        trades: typeof realTrades;
+      }
+    >();
+
+    for (const t of filtered) {
+      const key = t.tradingDate;
+      const entry = byDate.get(key) || {
+        date: key,
+        tradesCount: 0,
+        wins: 0,
+        losses: 0,
+        netPnl: 0,
+        grossPnl: 0,
+        totalCharges: 0,
+        trades: [],
+      };
+      entry.tradesCount += 1;
+      if (t.netPnl > 0) entry.wins += 1;
+      else entry.losses += 1;
+      entry.netPnl = Number((entry.netPnl + t.netPnl).toFixed(2));
+      entry.grossPnl = Number((entry.grossPnl + t.grossPnl).toFixed(2));
+      entry.totalCharges = Number((entry.totalCharges + t.totalCharges).toFixed(2));
+      entry.trades.push(t);
+      byDate.set(key, entry);
+    }
+
+    return {
+      month: month || getIstParts().dateStr.slice(0, 7),
+      totalRealTrades: filtered.length,
+      days: [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)),
     };
   }
 }
