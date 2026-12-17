@@ -466,8 +466,38 @@ export class ZebuLiveExecutionEngine {
       let remainingQty = Math.min(pos.openQuantity, brokerNetQty);
       let finalExitAvg = liveLtp;
 
+      let attemptLtp = liveLtp;
       for (let attempt = 1; attempt <= 3 && remainingQty > 0; attempt++) {
-        const limitSellPrice = computeMarketableSellLimitPrice(liveLtp, pos.tickSize);
+        // Before any retry (attempt >= 2), cancel lingering SELL orders & re-verify live PositionBook netqty
+        // so a slice that finished filling during the 1s wait can NEVER be double-sold into a short position
+        if (attempt > 1) {
+          const retryOrders = await this.rest.getOrderBook();
+          for (const ord of retryOrders.filter(isPendingSell)) {
+            try {
+              await this.rest.cancelOrder(ord.norenordno);
+            } catch {
+              // Already filled/canceled
+            }
+          }
+          await new Promise((r) => setTimeout(r, 200));
+          const retryPb = await this.rest.getPositionBook();
+          const retryBp = retryPb.find(
+            (p) => p.tsym === pos.contractSymbol && p.exch === pos.exchange
+          );
+          const retryNet = retryBp ? Math.max(0, Number(retryBp.netqty || 0)) : 0;
+          if (retryBp?.daysellavgprc && Number(retryBp.daysellavgprc) > 0) {
+            finalExitAvg = d(retryBp.daysellavgprc);
+          }
+          remainingQty = Math.min(pos.openQuantity, retryNet);
+          if (remainingQty <= 0) break;
+
+          const refreshedQuote = await this.rest.getQuotes(pos.exchange, pos.token).catch(() => null);
+          if (refreshedQuote && refreshedQuote.lp.gt(0)) {
+            attemptLtp = refreshedQuote.lp;
+          }
+        }
+
+        const limitSellPrice = computeMarketableSellLimitPrice(attemptLtp, pos.tickSize);
         const slices = buildFreezeSlices({
           index: pos.index,
           totalQuantity: remainingQty,
@@ -513,6 +543,9 @@ export class ZebuLiveExecutionEngine {
           });
         }
 
+        // Allow 400ms for exchange fills to settle before verifying PositionBook
+        await new Promise((r) => setTimeout(r, 400));
+
         // Verify actual fills via OrderBook + TradeBook + PositionBook
         const [, , pbAfter] = await Promise.all([
           this.rest.getOrderBook(),
@@ -527,7 +560,7 @@ export class ZebuLiveExecutionEngine {
           finalExitAvg = d(bpAfter.daysellavgprc);
         }
 
-        remainingQty = remAfter;
+        remainingQty = Math.min(pos.openQuantity, remAfter);
         if (remainingQty > 0 && attempt < 3) {
           await new Promise((r) => setTimeout(r, 1000));
         }
