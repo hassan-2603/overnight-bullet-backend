@@ -204,13 +204,7 @@ export class ZebuLiveExecutionEngine {
       if (pos.status !== 'OPEN') continue;
       pos.currentLtp = tick.ltp;
 
-      // Backup software SL check (only active on next trading day >= 09:15 IST per Rule 6)
-      if (pos.slActive && tick.ltp.lte(pos.activeStopLoss) && !this.isExitInProgress) {
-        const ist = getIstParts();
-        const reason: ExitReason = ist.hhmm === '09:15' ? 'GAP_DOWN_STOP_LOSS' : 'STOP_LOSS';
-        void this.executeSafeExitSequence(pos, reason, tick.ltp);
-        continue;
-      }
+      // Stop-loss disabled: hold overnight and exit all positions at 09:16 IST mandatory exit
 
       // Throttled async PostgreSQL LTP/P&L update every 2s
       if (nowMs - pos.lastDbSyncMs >= 2000) {
@@ -395,6 +389,11 @@ export class ZebuLiveExecutionEngine {
     exitAvgPrice: Decimal | null;
     remainingBrokerQty: number;
   }> {
+    // Wait up to 15s if another position's exit is currently running (never drop Position #2)
+    const waitStart = Date.now();
+    while (this.isExitInProgress && Date.now() - waitStart < 15_000) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
     if (this.isExitInProgress) {
       return {
         closed: false,
@@ -447,12 +446,14 @@ export class ZebuLiveExecutionEngine {
       );
       const brokerNetQty = brokerPos ? Number(brokerPos.netqty || 0) : 0;
 
-      // STEP 3: If brokerNetQty <= 0, MYNT SL-LMT already filled -> send ZERO SELL orders
+      // STEP 3: If brokerNetQty <= 0, position is already flat on Zebu -> send ZERO SELL orders
       if (brokerNetQty <= 0) {
-        const exitAvg = brokerPos?.daysellavgprc
-          ? d(brokerPos.daysellavgprc)
-          : pos.activeStopLoss;
-        await this.finalizeClosedPositionTx(pos, exitAvg, 'STOP_LOSS');
+        const exitAvg =
+          brokerPos?.daysellavgprc && Number(brokerPos.daysellavgprc) > 0
+            ? d(brokerPos.daysellavgprc)
+            : liveLtp;
+        const closeReason: ExitReason = exitAvg.gt(pos.entryPremium) ? 'PROFIT' : 'LOSS';
+        await this.finalizeClosedPositionTx(pos, exitAvg, closeReason);
         return {
           closed: true,
           zeroSellOrdersSent: true,
@@ -733,14 +734,20 @@ export class ZebuLiveExecutionEngine {
     const posBook = await this.rest.getPositionBook();
     let closedByBrokerSl = 0;
 
-    // 1. Check if any local OPEN position was closed on Zebu (e.g., broker-side SL-LMT filled)
+    // 1. Check if any local OPEN position was already closed on Zebu (require confirmed daysellqty > 0 so BOD lag never false-closes)
     for (const local of activeLocal) {
       const bp = posBook.find(
         (p) => p.tsym === local.contractSymbol && p.exch === local.exchange
       );
       const brokerNetQty = bp ? Number(bp.netqty || 0) : 0;
-      if (brokerNetQty === 0) {
-        const exitAvg = bp?.daysellavgprc ? d(bp.daysellavgprc) : d(local.activeStopLoss);
+      const daySellQty = bp ? Number(bp.daysellqty || 0) : 0;
+      if (brokerNetQty === 0 && daySellQty > 0) {
+        const exitAvg =
+          bp?.daysellavgprc && Number(bp.daysellavgprc) > 0
+            ? d(bp.daysellavgprc)
+            : d(local.currentLtp);
+        const entryPrem = d(local.entryPremium);
+        const closeReason: ExitReason = exitAvg.gt(entryPrem) ? 'PROFIT' : 'LOSS';
         const cached: CachedOpenPosition = {
           id: local.id,
           index: local.index,
@@ -751,7 +758,7 @@ export class ZebuLiveExecutionEngine {
           strike: local.strike,
           expiryDate: local.expiryDate,
           entryDate: local.entryDate,
-          entryPremium: d(local.entryPremium),
+          entryPremium: entryPrem,
           originalStopLoss: d(local.originalStopLoss),
           activeStopLoss: d(local.activeStopLoss),
           currentLtp: exitAvg,
@@ -761,10 +768,10 @@ export class ZebuLiveExecutionEngine {
           openQuantity: local.openQuantity,
           slCoveredQty: local.slCoveredQty,
           status: 'OPEN',
-          slActive: local.slActive,
+          slActive: false,
           lastDbSyncMs: Date.now(),
         };
-        await this.finalizeClosedPositionTx(cached, exitAvg, 'STOP_LOSS');
+        await this.finalizeClosedPositionTx(cached, exitAvg, closeReason);
         closedByBrokerSl++;
       }
     }
@@ -1153,8 +1160,8 @@ export class ZebuLiveExecutionEngine {
         entryDate: tradingDate,
         entryTimeIst: settings.evaluationTimeIst,
         entryPremium: avgFill.toFixed(4),
-        originalStopLoss: new Decimal(origSl).toFixed(4),
-        activeStopLoss: new Decimal(origSl).toFixed(4),
+        originalStopLoss: '0.0000',
+        activeStopLoss: '0.0000',
         currentLtp: avgFill.toFixed(4),
         lots: filledLots,
         lotSize: contract.lotSize,
@@ -1166,10 +1173,10 @@ export class ZebuLiveExecutionEngine {
         status: 'OPEN',
         strategyState: 'OVERNIGHT_HOLD',
         mode: 'LIVE',
-        slActive: false, // Rule 6: Inactive overnight!
+        slActive: false, // Stop-loss disabled: mandatory exit at 09:16 IST next day
         dayOpenPrice: open0915.toFixed(4),
         indexSpotPrice: close1519.toFixed(4),
-        nextScheduledAction: `Hold overnight · 30% SL (₹${origSl.toFixed(2)}) activates 09:15 IST next day`,
+        nextScheduledAction: 'Hold overnight · No SL · Mandatory exit at 09:16 IST next day',
       },
     });
 
@@ -1249,119 +1256,155 @@ export class ZebuLiveExecutionEngine {
   }
 
   /**
-   * LIVE 09:15 IST NEXT-DAY STOP-LOSS ACTIVATION & GAP-DOWN CHECK (Rule 6):
-   * - Case A: 09:15 open <= originalStopLoss -> immediate 4-Step Safe Exit (GAP_DOWN_STOP_LOSS).
-   * - Case B: 09:15 open > originalStopLoss  -> place exchange-side freeze-sliced SL-LMT & monitor backup software SL.
+   * LIVE 09:15 IST MORNING SESSION PREP (No Stop-Loss):
+   * - Ensures fresh Zebu session (syncs from shared TTS if needed).
+   * - Subscribes live option ticks for all open overnight positions.
+   * - Places ZERO stop-loss orders; all positions are held for the 09:16 IST mandatory exit.
    */
   public async activateNextDayStopLoss0915(tradingDate: string): Promise<void> {
+    if (!this.rest.isAuthenticated()) {
+      await zebuSessionService.syncFromSharedTts().catch(() => false);
+    }
     if (!this.rest.isAuthenticated()) return;
+
     await this.hydrateCacheFromDb();
-    await this.reconcileScopedPositions();
 
     const openRows = await prisma.position.findMany({
       where: { status: 'OPEN', mode: 'LIVE', entryDate: { lt: tradingDate } },
     });
 
     for (const r of openRows) {
-      const quote = await this.rest.getQuotes(r.exchange, r.token);
-      const openLtp = quote.lp;
-      const origSl = d(r.originalStopLoss);
+      try {
+        await norenWstpClient.subscribeTokens([`${r.exchange}|${r.token}`]);
+        const quote = await this.rest.getQuotes(r.exchange, r.token).catch(() => null);
+        const liveLtp = quote && quote.lp.gt(0) ? quote.lp : d(r.currentLtp);
 
-      const cached: CachedOpenPosition = {
-        id: r.id,
-        index: r.index,
-        exchange: r.exchange,
-        token: r.token,
-        contractSymbol: r.contractSymbol,
-        optionType: r.optionType,
-        strike: r.strike,
-        expiryDate: r.expiryDate,
-        entryDate: r.entryDate,
-        entryPremium: d(r.entryPremium),
-        originalStopLoss: origSl,
-        activeStopLoss: origSl,
-        currentLtp: openLtp,
-        lotSize: r.lotSize,
-        freezeQty: r.freezeQty,
-        tickSize: d(r.tickSize),
-        openQuantity: r.openQuantity,
-        slCoveredQty: r.slCoveredQty,
-        status: 'OPEN',
-        slActive: true,
-        lastDbSyncMs: Date.now(),
-      };
-
-      await prisma.position.update({
-        where: { id: r.id },
-        data: { slActive: true, strategyState: 'EXIT_MONITORING', currentLtp: openLtp.toFixed(4) },
-      });
-      this.cachePosition(cached);
-
-      // Case A: Gap-down open at or below SL -> immediate Safe Exit at actual market price
-      if (openLtp.lte(origSl)) {
-        await this.executeSafeExitSequence(cached, 'GAP_DOWN_STOP_LOSS', openLtp);
-      } else {
-        // Case B: Place exchange-side freeze-sliced SL-LMT (inner ₹5 offset) + subscribe live ticks
-        await this.ensureExchangeSlCoverage({
-          positionId: r.id,
+        const cached: CachedOpenPosition = {
+          id: r.id,
           index: r.index,
           exchange: r.exchange,
           token: r.token,
           contractSymbol: r.contractSymbol,
-          filledQty: r.openQuantity,
-          activeSlCoveredQty: r.slCoveredQty,
-          exactSl: origSl,
+          optionType: r.optionType,
+          strike: r.strike,
+          expiryDate: r.expiryDate,
+          entryDate: r.entryDate,
+          entryPremium: d(r.entryPremium),
+          originalStopLoss: new Decimal(0),
+          activeStopLoss: new Decimal(0),
+          currentLtp: liveLtp,
           lotSize: r.lotSize,
           freezeQty: r.freezeQty,
           tickSize: d(r.tickSize),
-          mode: 'LIVE',
+          openQuantity: r.openQuantity,
+          slCoveredQty: 0,
+          status: 'OPEN',
+          slActive: false,
+          lastDbSyncMs: Date.now(),
+        };
+
+        await prisma.position.update({
+          where: { id: r.id },
+          data: {
+            slActive: false,
+            strategyState: 'OVERNIGHT_HOLD',
+            currentLtp: liveLtp.toFixed(4),
+            nextScheduledAction: 'No SL · Mandatory exit at 09:16 IST',
+          },
         });
-        await norenWstpClient.subscribeTokens([`${r.exchange}|${r.token}`]);
+        this.cachePosition(cached);
+      } catch (err) {
+        await prisma.executionLog
+          .create({
+            data: {
+              level: 'WARN',
+              category: 'SCHEDULER',
+              action: 'MORNING_PREP_0915_ERROR',
+              entityType: 'Position',
+              entityId: r.id,
+              message: `09:15 prep warning for ${r.contractSymbol}: ${(err as Error).message}`,
+            },
+          })
+          .catch(() => {});
       }
     }
   }
 
   /**
-   * LIVE 09:16 IST MANDATORY MARKET EXIT (Rule 6):
-   * Executes the 4-Step Safe Exit Sequence for any remaining OPEN live positions.
+   * LIVE 09:16 IST MANDATORY MARKET EXIT (No Stop-Loss):
+   * Executes the 4-Step Safe Exit Sequence independently for every remaining OPEN live position.
    */
   public async executeMandatoryExit0916(tradingDate: string): Promise<void> {
+    if (!this.rest.isAuthenticated()) {
+      await zebuSessionService.syncFromSharedTts().catch(() => false);
+    }
     if (!this.rest.isAuthenticated()) return;
+
+    await this.hydrateCacheFromDb();
+
     const openRows = await prisma.position.findMany({
       where: { status: 'OPEN', mode: 'LIVE', entryDate: { lt: tradingDate } },
     });
 
     for (const r of openRows) {
-      const quote = await this.rest.getQuotes(r.exchange, r.token);
-      const liveLtp = quote.lp;
-      const entryPrem = d(r.entryPremium);
-      const reason: ExitReason = liveLtp.gt(entryPrem) ? 'PROFIT' : 'LOSS';
+      try {
+        let liveLtp = new Decimal(0);
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          const quote = await this.rest.getQuotes(r.exchange, r.token).catch(() => null);
+          if (quote && quote.lp.gt(0)) {
+            liveLtp = quote.lp;
+            break;
+          }
+          if (attempt < 3) {
+            await new Promise((res) => setTimeout(res, 1000));
+          }
+        }
+        if (liveLtp.lte(0)) {
+          liveLtp = d(r.currentLtp).gt(0) ? d(r.currentLtp) : d(r.entryPremium);
+        }
 
-      const cached: CachedOpenPosition = {
-        id: r.id,
-        index: r.index,
-        exchange: r.exchange,
-        token: r.token,
-        contractSymbol: r.contractSymbol,
-        optionType: r.optionType,
-        strike: r.strike,
-        expiryDate: r.expiryDate,
-        entryDate: r.entryDate,
-        entryPremium: entryPrem,
-        originalStopLoss: d(r.originalStopLoss),
-        activeStopLoss: d(r.activeStopLoss),
-        currentLtp: liveLtp,
-        lotSize: r.lotSize,
-        freezeQty: r.freezeQty,
-        tickSize: d(r.tickSize),
-        openQuantity: r.openQuantity,
-        slCoveredQty: r.slCoveredQty,
-        status: 'OPEN',
-        slActive: true,
-        lastDbSyncMs: Date.now(),
-      };
+        const entryPrem = d(r.entryPremium);
+        const reason: ExitReason = liveLtp.gt(entryPrem) ? 'PROFIT' : 'LOSS';
 
-      await this.executeSafeExitSequence(cached, reason, liveLtp);
+        const cached: CachedOpenPosition = {
+          id: r.id,
+          index: r.index,
+          exchange: r.exchange,
+          token: r.token,
+          contractSymbol: r.contractSymbol,
+          optionType: r.optionType,
+          strike: r.strike,
+          expiryDate: r.expiryDate,
+          entryDate: r.entryDate,
+          entryPremium: entryPrem,
+          originalStopLoss: new Decimal(0),
+          activeStopLoss: new Decimal(0),
+          currentLtp: liveLtp,
+          lotSize: r.lotSize,
+          freezeQty: r.freezeQty,
+          tickSize: d(r.tickSize),
+          openQuantity: r.openQuantity,
+          slCoveredQty: r.slCoveredQty,
+          status: 'OPEN',
+          slActive: false,
+          lastDbSyncMs: Date.now(),
+        };
+
+        await this.executeSafeExitSequence(cached, reason, liveLtp);
+      } catch (err) {
+        await prisma.executionLog
+          .create({
+            data: {
+              level: 'ERROR',
+              category: 'EXIT',
+              action: 'MANDATORY_EXIT_0916_ERROR',
+              entityType: 'Position',
+              entityId: r.id,
+              message: `09:16 exit error for ${r.contractSymbol}: ${(err as Error).message}`,
+            },
+          })
+          .catch(() => {});
+      }
     }
   }
 

@@ -14,7 +14,7 @@ export class SchedulerService {
     if (this.running) return;
     this.running = true;
 
-    // 09:15 IST Mon-Fri: Reconcile overnight positions & evaluate opening tick against 30% SL
+    // 09:15 IST Mon-Fri: Morning session sync & live option tick subscribe (NO stop-loss)
     const t0915 = cron.schedule(
       '15 9 * * 1-5',
       async () => {
@@ -25,34 +25,22 @@ export class SchedulerService {
         if (mode === 'LIVE') {
           await zebuLiveEngine.activateNextDayStopLoss0915(ist.dateStr);
           store.addSchedulerRecord({
-            jobName: 'SL_ACTIVATION_0915',
+            jobName: 'MORNING_PREP_0915',
             index: null,
             scheduledFor: new Date().toISOString(),
             status: 'SUCCESS',
-            message: `LIVE 09:15 IST SL-LMT / gap-down evaluation completed for ${ist.dateStr}`,
+            message: `LIVE 09:15 IST morning prep completed (No SL · awaiting 09:16 IST exit) for ${ist.dateStr}`,
           });
           return;
         }
 
         await executionEngine.reconcileWithBroker();
-        const openPositions = executionEngine.getOpenPositions();
-        for (const pos of openPositions) {
-          const prem = marketDataService.getOptionPremium(pos.contractSymbol, pos.index);
-          if (prem == null) continue;
-          await executionEngine.processExitTick({
-            positionId: pos.id,
-            currentDate: ist.dateStr,
-            currentTimeIst: '09:15',
-            currentPremium: prem,
-            isOpeningTickAt0915: true,
-          });
-        }
         store.addSchedulerRecord({
-          jobName: 'SL_ACTIVATION_0915',
+          jobName: 'MORNING_PREP_0915',
           index: null,
           scheduledFor: new Date().toISOString(),
           status: 'SUCCESS',
-          message: `PAPER evaluated ${openPositions.length} open overnight position(s) at 09:15 IST`,
+          message: `PAPER 09:15 IST morning prep completed (No SL · awaiting 09:16 IST exit)`,
         });
       },
       { timezone: IST_TIMEZONE }
@@ -184,7 +172,7 @@ export class SchedulerService {
       timezone: IST_TIMEZONE,
       tradingMode: store.getState().settings.tradingMode,
       jobs: [
-        { name: 'SL_ACTIVATION_0915', cron: '15 9 * * 1-5', timeIst: '09:15 IST' },
+        { name: 'MORNING_PREP_0915', cron: '15 9 * * 1-5', timeIst: '09:15 IST' },
         { name: 'MANDATORY_EXIT_0916', cron: '16 9 * * 1-5', timeIst: '09:16 IST' },
         { name: 'DAILY_SIGNAL_1520', cron: '20 15 * * 1-5', timeIst: '15:20 IST' },
       ],

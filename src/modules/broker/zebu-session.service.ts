@@ -269,12 +269,22 @@ export class ZebuSessionService {
 
   /**
    * Enforces automatic 06:00:00 AM IST session expiry (called by 1-second server clock).
+   * When sharing a read-only TTS session, clears local state WITHOUT calling POST /Logout
+   * so TTS's morning token is never invalidated on Zebu.
    */
   public async enforceExpiryIfNeeded(now: Date = new Date()): Promise<boolean> {
     if (!this.activeExpiresAt || !this.activeAccountId) return false;
     if (now >= this.activeExpiresAt) {
       const id = this.activeAccountId;
-      await this.disconnect('Auto-disconnected at 06:00:00 AM IST session expiry', id);
+      if (ttsSharedSessionService.isConfigured()) {
+        this.ws.disconnect();
+        this.rest.setSession(null);
+        this.activeAccountId = null;
+        this.activeExpiresAt = null;
+        await this.markDisconnected(id, 'Cleared local shared session at 06:00:00 AM IST boundary');
+      } else {
+        await this.disconnect('Auto-disconnected at 06:00:00 AM IST session expiry', id);
+      }
       return true;
     }
     return false;

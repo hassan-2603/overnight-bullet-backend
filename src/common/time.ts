@@ -109,7 +109,7 @@ export function getNextScheduledEvent(now: Date = new Date()): {
   const ist = getIstParts(now);
   const nowSec = ist.hours * 3600 + ist.minutes * 60 + ist.seconds;
   const events = [
-    { label: 'Next-Day SL Activation (09:15 IST)', timeIst: '09:15', sec: 9 * 3600 + 15 * 60 },
+    { label: 'Market Open Sync (09:15 IST)', timeIst: '09:15', sec: 9 * 3600 + 15 * 60 },
     { label: 'Mandatory Market Exit (09:16 IST)', timeIst: '09:16', sec: 9 * 3600 + 16 * 60 },
     { label: 'Daily Signal & Entry (15:20 IST)', timeIst: '15:20', sec: 15 * 3600 + 20 * 60 },
   ];
@@ -127,11 +127,11 @@ export function getNextScheduledEvent(now: Date = new Date()): {
   }
 
   const nextDay = nextTradingDay(ist.dateStr);
-  const nextTargetUtc = istDateTimeToUtc(nextDay, '09:15');
+  const nextTargetUtc = istDateTimeToUtc(nextDay, '09:16');
   const diffSec = Math.max(0, Math.floor((nextTargetUtc.getTime() - now.getTime()) / 1000));
   return {
-    label: `SL Activation (${nextDay} 09:15 IST)`,
-    timeIst: '09:15',
+    label: `Mandatory Exit (${nextDay} 09:16 IST)`,
+    timeIst: '09:16',
     countdownSeconds: diffSec,
   };
 }

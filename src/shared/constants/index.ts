@@ -61,9 +61,9 @@ export const PLAYBOOK_RULES = [
   },
   {
     number: 6,
-    title: '30% Option Premium Stop-Loss',
+    title: 'No Stop-Loss · Mandatory 09:16 IST Exit',
     description:
-      'SL = Entry Premium × 0.70. Inactive overnight, active at 09:15 IST next trading day. Gap-down at or below SL exits immediately at 09:15 market price; otherwise monitor SL and mandatory market exit at 09:16 IST.',
+      'No stop-loss is placed on overnight positions. Hold through 09:15 IST market open and exit all open trades at 09:16 IST next trading day.',
   },
   {
     number: 7,
