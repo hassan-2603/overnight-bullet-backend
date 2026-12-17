@@ -46,13 +46,18 @@ async function bootstrap() {
     void zebuLiveEngine.onOrderStreamUpdate(evt);
   });
 
-  // Auto-restore unexpired Fernet Zebu session from PostgreSQL without re-calling QuickAuth
+  // Auto-restore unexpired Fernet Zebu session (or sync shared TTS session) without re-calling QuickAuth
   try {
-    const restored = await zebuSessionService.restoreSessionOnStartup();
+    const syncedShared = await zebuSessionService.syncFromSharedTts();
+    const restored = syncedShared || (await zebuSessionService.restoreSessionOnStartup());
     if (restored) {
       await zebuLiveEngine.hydrateCacheFromDb();
       await realtimeCandleService.backfillTodayFromTpSeries();
-      console.log('[Zebu MYNT] Restored unexpired session from PostgreSQL and reconnected NorenWSTP.');
+      console.log(
+        syncedShared
+          ? '[Zebu MYNT] Synced active shared session from read-only TTS and connected NorenWSTP.'
+          : '[Zebu MYNT] Restored unexpired session from PostgreSQL and reconnected NorenWSTP.'
+      );
     }
   } catch {
     console.log('[Zebu MYNT] PostgreSQL session auto-restore skipped (database offline or no session).');
@@ -64,6 +69,11 @@ async function bootstrap() {
     void zebuSessionService.enforceExpiryIfNeeded().catch(() => {});
   }, 1000);
 
+  // 30-second read-only shared TTS session rotation check (handles 06:00 AM IST daily token refresh)
+  const sharedSyncClock = setInterval(() => {
+    void zebuSessionService.syncFromSharedTts().catch(() => {});
+  }, 30_000);
+
   schedulerService.start();
 
   server.listen(env.PORT, () => {
@@ -74,6 +84,7 @@ async function bootstrap() {
 
   const shutdown = () => {
     clearInterval(serverClock);
+    clearInterval(sharedSyncClock);
     schedulerService.stop();
     norenWstpClient.disconnect();
     wsHub.close();

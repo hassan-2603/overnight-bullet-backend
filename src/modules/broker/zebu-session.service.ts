@@ -13,6 +13,8 @@ import {
   zebuMyntClient,
 } from './zebu-mynt.client';
 import { NorenWstpClient, norenWstpClient } from './noren-wstp.client';
+import { ttsSharedSessionService } from './tts-shared-session.service';
+import { env } from '../../config/env';
 
 export interface ZebuConnectionStatus {
   connected: boolean;
@@ -42,6 +44,26 @@ export class ZebuSessionService {
   constructor(rest: ZebuMyntClient = zebuMyntClient, ws: NorenWstpClient = norenWstpClient) {
     this.rest = rest;
     this.ws = ws;
+    this.rest.setSessionExpiredHandler(async (uid) => {
+      const shared = await ttsSharedSessionService.fetchActiveSession(uid);
+      if (shared) {
+        this.ws.connect(shared.session);
+        if (this.activeAccountId) {
+          await prisma.brokerAccount
+            .update({
+              where: { id: this.activeAccountId },
+              data: {
+                encryptedSession: fernetEncrypt(JSON.stringify(shared.session)),
+                isConnected: true,
+                lastError: null,
+              },
+            })
+            .catch(() => {});
+        }
+        return shared.session;
+      }
+      return null;
+    });
   }
 
   public async getLatestAccount() {
@@ -50,12 +72,89 @@ export class ZebuSessionService {
     });
   }
 
+  /**
+   * Syncs the active susertoken from read-only TTS (`tts_db.broker_sessions`)
+   * without calling QuickAuth (prevents session-key collisions).
+   */
+  public async syncFromSharedTts(explicitClientId?: string): Promise<boolean> {
+    if (!ttsSharedSessionService.isConfigured()) return false;
+    const latest = await this.getLatestAccount().catch(() => null);
+    const clientId = (explicitClientId || env.TTS_SHARED_CLIENT_ID || latest?.clientId || '').trim();
+    if (!clientId) return false;
+
+    const shared = await ttsSharedSessionService.fetchActiveSession(clientId);
+    if (!shared) return false;
+
+    const currentToken = this.rest.getSession()?.susertoken;
+    if (currentToken === shared.session.susertoken && this.ws.isConnected()) {
+      return true;
+    }
+
+    this.rest.setSession(shared.session);
+    const expiresAt = shared.expiresAt || computeNext0600IstUtc(new Date());
+    this.activeExpiresAt = expiresAt;
+
+    let limits: ZebuMarginLimits | null = null;
+    try {
+      limits = await this.rest.getLimits();
+    } catch {
+      limits = null;
+    }
+
+    const encryptedSession = fernetEncrypt(JSON.stringify(shared.session));
+    if (latest && latest.clientId === clientId) {
+      const updated = await prisma.brokerAccount.update({
+        where: { id: latest.id },
+        data: {
+          encryptedSession,
+          isConnected: true,
+          expiresAt,
+          lastMarginCash: limits ? limits.cash.toFixed(4) : latest.lastMarginCash,
+          lastMarginAvailable: limits ? limits.availableMargin.toFixed(4) : latest.lastMarginAvailable,
+          lastError: null,
+        },
+      });
+      this.activeAccountId = updated.id;
+    } else {
+      const created = await prisma.brokerAccount.create({
+        data: {
+          brokerName: 'ZEBU_MYNT',
+          clientId,
+          vendorCode: clientId,
+          encryptedPassword: fernetEncrypt('SHARED_TTS_SESSION'),
+          encryptedApiSecret: fernetEncrypt('SHARED_TTS_SESSION'),
+          encryptedSession,
+          isConnected: true,
+          wsConnected: false,
+          lastLoginAt: new Date(),
+          expiresAt,
+          lastMarginCash: limits ? limits.cash.toFixed(4) : null,
+          lastMarginAvailable: limits ? limits.availableMargin.toFixed(4) : null,
+          lastError: null,
+        },
+      });
+      this.activeAccountId = created.id;
+    }
+
+    this.ws.connect(shared.session);
+    return true;
+  }
+
   public async connectWithQuickAuth(input: ZebuQuickAuthInput): Promise<{
     session: ZebuSession;
     expiresAt: Date;
     limits: ZebuMarginLimits | null;
   }> {
-    const session = await this.rest.quickAuth(input);
+    // If read-only TTS already holds a live susertoken for this clientId, reuse it
+    // instead of calling QuickAuth (prevents bumping TTS & triggering a 5s relogin loop)
+    const shared = await ttsSharedSessionService.fetchActiveSession(input.clientId.trim());
+    let session: ZebuSession;
+    if (shared) {
+      this.rest.setSession(shared.session);
+      session = shared.session;
+    } else {
+      session = await this.rest.quickAuth(input);
+    }
     const now = new Date();
     const expiresAt = computeNext0600IstUtc(now);
 

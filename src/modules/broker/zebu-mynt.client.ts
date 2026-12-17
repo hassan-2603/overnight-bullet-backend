@@ -209,6 +209,7 @@ export class ZebuMyntClient {
   private readonly proxyUrl: string;
   private readonly transport: ZebuHttpTransport;
   private session: ZebuSession | null = null;
+  private onSessionExpired?: (uid: string) => Promise<ZebuSession | null>;
 
   constructor(options?: {
     baseUrl?: string;
@@ -218,6 +219,10 @@ export class ZebuMyntClient {
     this.baseUrl = (options?.baseUrl || env.ZEBU_REST_BASE_URL).replace(/\/+$/, '');
     this.proxyUrl = options?.proxyUrl ?? env.ZEBU_PROXY_URL;
     this.transport = options?.transport ?? defaultZebuHttpTransport;
+  }
+
+  public setSessionExpiredHandler(handler: (uid: string) => Promise<ZebuSession | null>): void {
+    this.onSessionExpired = handler;
   }
 
   public setSession(session: ZebuSession | null): void {
@@ -239,7 +244,8 @@ export class ZebuMyntClient {
   private async postRaw<T = Record<string, unknown>>(
     endpoint: string,
     payload: Record<string, unknown>,
-    authenticated = true
+    authenticated = true,
+    allowRetry = true
   ): Promise<T> {
     const compactJson = JSON.stringify(payload);
     let body = `jData=${compactJson}`;
@@ -259,6 +265,21 @@ export class ZebuMyntClient {
       parsed = JSON.parse(resp.text);
     } catch {
       parsed = null;
+    }
+
+    const emsgLower =
+      parsed && typeof parsed === 'object' && 'emsg' in parsed
+        ? String((parsed as { emsg?: unknown }).emsg || '').toLowerCase()
+        : '';
+    const isExpired =
+      emsgLower.includes('session expired') || emsgLower.includes('invalid session key');
+
+    if (authenticated && allowRetry && isExpired && this.onSessionExpired && this.session?.uid) {
+      const refreshed = await this.onSessionExpired(this.session.uid);
+      if (refreshed && refreshed.susertoken !== this.session.susertoken) {
+        this.session = refreshed;
+        return this.postRaw<T>(endpoint, payload, true, false);
+      }
     }
 
     if (resp.status >= 400) {

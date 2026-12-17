@@ -22,4 +22,7 @@ export const env = {
     process.env.REPORT_HTML_PATH ||
     path.resolve(process.cwd(), '../Strategy_Report.html'),
   CORS_ORIGIN: process.env.CORS_ORIGIN || 'http://localhost:5173',
+  TTS_DATABASE_URL: process.env.TTS_DATABASE_URL || '',
+  TTS_TOKEN_ENCRYPTION_KEY: process.env.TTS_TOKEN_ENCRYPTION_KEY || '',
+  TTS_SHARED_CLIENT_ID: process.env.TTS_SHARED_CLIENT_ID || '',
 };
