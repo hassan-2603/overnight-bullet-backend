@@ -1,7 +1,10 @@
+import crypto from 'crypto';
 import { Pool } from 'pg';
 import { env } from '../../config/env';
 import { fernetDecrypt } from './fernet.crypto';
 import { ZebuSession } from './zebu-mynt.client';
+
+const TTS_PBKDF2_SALT = 'tts_token_salt_constant_v1';
 
 export interface SharedTtsSessionResult {
   session: ZebuSession;
@@ -18,9 +21,27 @@ export interface SharedTtsSessionResult {
  */
 export class TtsSharedSessionService {
   private pool: Pool | null = null;
+  private derivedFernetKey: string | null = null;
 
   public isConfigured(): boolean {
     return Boolean(env.TTS_DATABASE_URL && env.TTS_TOKEN_ENCRYPTION_KEY);
+  }
+
+  private getDerivedFernetKey(): string {
+    if (!this.derivedFernetKey) {
+      const derived = crypto.pbkdf2Sync(
+        Buffer.from(env.TTS_TOKEN_ENCRYPTION_KEY, 'utf8'),
+        Buffer.from(TTS_PBKDF2_SALT, 'utf8'),
+        100_000,
+        32,
+        'sha256'
+      );
+      this.derivedFernetKey = derived
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_');
+    }
+    return this.derivedFernetKey;
   }
 
   private getPool(): Pool | null {
@@ -62,7 +83,7 @@ export class TtsSharedSessionService {
       if (!row || !row.access_token_enc) return null;
       if (row.expires_at && new Date() >= new Date(row.expires_at)) return null;
 
-      const rawToken = fernetDecrypt(row.access_token_enc, env.TTS_TOKEN_ENCRYPTION_KEY).trim();
+      const rawToken = fernetDecrypt(row.access_token_enc, this.getDerivedFernetKey()).trim();
       if (!rawToken) return null;
 
       // Support either raw susertoken string or JSON bundle

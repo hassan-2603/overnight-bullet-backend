@@ -162,7 +162,7 @@ export class NorenWstpClient extends EventEmitter {
           void this.sendTokenChunks([...this.subscribedTokens]);
           this.emit('authenticated', { uid: this.session!.uid });
         } else {
-          this.emit('error', new Error(`NorenWSTP handshake rejected: ${JSON.stringify(msg)}`));
+          this.emit('wsError', new Error(`NorenWSTP handshake rejected: ${JSON.stringify(msg)}`));
           ws.close();
         }
         return;

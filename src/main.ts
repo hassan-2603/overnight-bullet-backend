@@ -32,6 +32,10 @@ async function bootstrap() {
     await realtimeCandleService.backfillTodayFromTpSeries().catch(() => {});
   });
 
+  norenWstpClient.on('wsError', (err: Error) => {
+    console.warn('[NorenWSTP]', err.message);
+  });
+
   norenWstpClient.on('disconnected', async () => {
     await zebuSessionService.updateWsStatus(false).catch(() => {});
     wsHub.broadcast('zebu:status', { wsConnected: false });
