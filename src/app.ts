@@ -4,6 +4,7 @@ import helmet from 'helmet';
 import { ZodError } from 'zod';
 import { env } from './config/env';
 import { store } from './database/store';
+import { prisma } from './database/prisma';
 import { dashboardService } from './modules/dashboard/dashboard.service';
 import { settingsService } from './modules/settings/settings.service';
 import { instrumentsService } from './modules/instruments/instruments.service';
@@ -92,9 +93,13 @@ export function createApp() {
     }
   });
 
-  app.get('/api/dashboard/trade-calendar', (req, res) => {
-    const month = req.query.month ? String(req.query.month) : undefined;
-    res.json(dashboardService.getTradeCalendar(month));
+  app.get('/api/dashboard/trade-calendar', async (req, res, next) => {
+    try {
+      const month = req.query.month ? String(req.query.month) : undefined;
+      res.json(await dashboardService.getTradeCalendar(month));
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Settings
@@ -159,12 +164,53 @@ export function createApp() {
     res.json(synced);
   });
 
-  // Positions & Paper Execution Controls
-  app.get('/api/positions', (_req, res) => {
+  // Positions & Paper Execution Controls (ONLY Overnight Bullet's own positions — never pre-existing broker trades)
+  app.get('/api/positions', async (_req, res) => {
+    const liveDbPositions = await zebuLiveEngine.getLiveOpenPositionsFromDb();
+    const paperPositions = executionEngine.getOpenPositions();
+    let liveOrders: Array<Record<string, unknown>> = [];
+    let liveSlEvents: Array<Record<string, unknown>> = [];
+    try {
+      const dbOrders = await prisma.orderSlice.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 40,
+      });
+      liveOrders = dbOrders.map((o) => ({
+        id: o.id,
+        brokerOrderId: o.brokerOrderId,
+        index: o.index,
+        contractSymbol: o.contractSymbol,
+        side: o.side,
+        quantity: o.quantity,
+        filledQuantity: o.filledQuantity,
+        averagePrice: o.averagePrice ? Number(o.averagePrice) : o.limitPrice ? Number(o.limitPrice) : null,
+        status: o.status,
+        mode: o.mode,
+        reason: `${o.purpose} (${o.priceType})`,
+        createdAt: o.createdAt.toISOString(),
+      }));
+      const dbSl = await prisma.stopLossEvent.findMany({
+        orderBy: { occurredAtUtc: 'desc' },
+        take: 40,
+      });
+      liveSlEvents = dbSl.map((ev) => ({
+        id: ev.id,
+        positionId: ev.positionId,
+        eventType: ev.eventType,
+        triggerPremium: Number(ev.triggerPremium),
+        observedPremium: Number(ev.observedPremium),
+        eventTimeIst: ev.eventTimeIst,
+        occurredAtUtc: ev.occurredAtUtc.toISOString(),
+        notes: ev.notes,
+      }));
+    } catch {
+      // ignore if DB unavailable in unit tests
+    }
+
     res.json({
-      openPositions: executionEngine.getOpenPositions(),
-      recentOrders: store.getState().orders.slice(0, 50),
-      stopLossEvents: store.getState().stopLossEvents.slice(0, 50),
+      openPositions: [...liveDbPositions, ...paperPositions],
+      recentOrders: [...liveOrders, ...store.getState().orders.slice(0, 30)],
+      stopLossEvents: [...liveSlEvents, ...store.getState().stopLossEvents.slice(0, 30)],
     });
   });
 

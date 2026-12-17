@@ -1,5 +1,5 @@
 import Decimal from 'decimal.js';
-import { ExitReason, IndexSymbol } from '../../shared/types';
+import { ExitReason, IndexSymbol, LivePositionDTO, StrategyState } from '../../shared/types';
 import { d, floorToTick, prisma, roundToTick } from '../../database/prisma';
 import { buildFreezeSlices } from '../broker/freeze-slicer';
 import {
@@ -608,18 +608,103 @@ export class ZebuLiveExecutionEngine {
     if (this.delayedFillPollTimer) return;
     this.delayedFillPollTimer = setInterval(async () => {
       if (this.isExitInProgress) return;
+      try {
+        await this.promoteDelayedEntrySlices();
+      } catch {
+        // Retry on next 5s tick
+      }
       const openEntries = await prisma.orderSlice.count({
         where: { purpose: 'ENTRY', status: { in: ['OPEN', 'PARTIAL'] } },
       });
-      if (openEntries === 0) {
-        if (this.delayedFillPollTimer) {
-          clearInterval(this.delayedFillPollTimer);
-          this.delayedFillPollTimer = null;
-        }
-        return;
+      if (openEntries === 0 && this.delayedFillPollTimer) {
+        clearInterval(this.delayedFillPollTimer);
+        this.delayedFillPollTimer = null;
       }
-      await this.reconcileScopedPositions();
     }, 5_000);
+  }
+
+  /**
+   * Checks ONLY Overnight Bullet's own OPEN/PARTIAL ENTRY OrderSlices in Zebu OrderBook
+   * (NEVER imports or touches any pre-existing broker positions).
+   * Promotes any delayed fills into the matching Position so localOpenQty matches filled slices.
+   */
+  public async promoteDelayedEntrySlices(): Promise<void> {
+    const pendingSlices = await prisma.orderSlice.findMany({
+      where: { purpose: 'ENTRY', status: { in: ['OPEN', 'PARTIAL'] }, brokerOrderId: { not: null } },
+    });
+    if (pendingSlices.length === 0) return;
+
+    const orderBook = await this.rest.getOrderBook();
+    const obById = new Map(orderBook.map((o) => [o.norenordno, o]));
+
+    for (const slice of pendingSlices) {
+      const ob = obById.get(slice.brokerOrderId!);
+      if (!ob) continue;
+      const st = ob.status.toUpperCase();
+      const fillQty = Math.max(0, Number(ob.fillshares || 0));
+      const avgPx = ob.avgprc && Number(ob.avgprc) > 0 ? d(ob.avgprc) : d(slice.limitPrice || 0);
+
+      const deltaQty = fillQty - slice.filledQuantity;
+      const nextStatus =
+        st === 'COMPLETE'
+          ? 'COMPLETE'
+          : st === 'REJECTED'
+          ? 'REJECTED'
+          : st === 'CANCELED'
+          ? 'CANCELED'
+          : fillQty > 0
+          ? 'PARTIAL'
+          : 'OPEN';
+
+      if (deltaQty > 0 || nextStatus !== slice.status) {
+        await prisma.orderSlice.update({
+          where: { id: slice.id },
+          data: {
+            filledQuantity: fillQty,
+            averagePrice: avgPx.gt(0) ? avgPx.toFixed(4) : slice.averagePrice,
+            status: nextStatus,
+            rejectionReason: ob.rejreason || null,
+            completedAt: ['COMPLETE', 'REJECTED', 'CANCELED'].includes(nextStatus)
+              ? new Date()
+              : null,
+          },
+        });
+      }
+
+      if (deltaQty > 0 && slice.positionId) {
+        const updatedPos = await prisma.position.update({
+          where: { id: slice.positionId },
+          data: {
+            quantity: { increment: deltaQty },
+            openQuantity: { increment: deltaQty },
+            lots: { increment: Math.floor(deltaQty / slice.lotSize) },
+          },
+        });
+        this.cachePosition({
+          id: updatedPos.id,
+          index: updatedPos.index,
+          exchange: updatedPos.exchange,
+          token: updatedPos.token,
+          contractSymbol: updatedPos.contractSymbol,
+          optionType: updatedPos.optionType,
+          strike: updatedPos.strike,
+          expiryDate: updatedPos.expiryDate,
+          entryDate: updatedPos.entryDate,
+          entryPremium: d(updatedPos.entryPremium),
+          originalStopLoss: d(updatedPos.originalStopLoss),
+          activeStopLoss: d(updatedPos.activeStopLoss),
+          currentLtp: d(updatedPos.currentLtp),
+          lotSize: updatedPos.lotSize,
+          freezeQty: updatedPos.freezeQty,
+          tickSize: d(updatedPos.tickSize),
+          openQuantity: updatedPos.openQuantity,
+          slCoveredQty: updatedPos.slCoveredQty,
+          status: updatedPos.status as CachedOpenPosition['status'],
+          slActive: updatedPos.slActive,
+          lastDbSyncMs: Date.now(),
+        });
+      }
+    }
   }
 
   /**
@@ -899,14 +984,15 @@ export class ZebuLiveExecutionEngine {
       return { executed: false, reason: `Invalid live option quote (₹${quote.lp.toFixed(2)}) for ${contract.tsym}` };
     }
 
-    // 7. Rule 7: Calculate affordable lots using official Zebu lotSize
+    // 7. Rule 7: Calculate affordable lots using +2% marketable buffer price so all slices fill cleanly without exceeding 20% budget
     const allocPct = index === 'NIFTY' ? settings.niftyAllocationPct : settings.sensexAllocationPct;
+    const bufferedPremium = roundToTick(quote.lp.mul('1.02'), contract.tickSize);
     const sizing = calculatePositionSizing({
       currentCapital: effectiveCapital,
       startingCapital: settings.startingCapital,
       allocationPct: allocPct,
       sizingMode: settings.sizingMode,
-      optionPremium: quote.lp.toNumber(),
+      optionPremium: bufferedPremium.toNumber(),
       lotSize: contract.lotSize,
     });
 
@@ -1005,24 +1091,53 @@ export class ZebuLiveExecutionEngine {
       });
     }
 
-    // 9. Fast 2 x 200ms parallel poll to verify actual fills
-    await this.pollAfterEntrySubmission();
-    const posBook = await this.rest.getPositionBook();
-    const bp = posBook.find((p) => p.tsym === contract.tsym && p.exch === contract.exchange);
-    const filledQty = bp ? Math.max(0, Number(bp.netqty || 0)) : 0;
-    const avgFill = bp?.daybuyavgprc && Number(bp.daybuyavgprc) > 0 ? d(bp.daybuyavgprc) : quote.lp;
+    // 9. Verify fills STRICTLY across our own submittedOrderIds (never counts pre-existing broker positions)
+    let filledQty = 0;
+    let weightedFillVal = new Decimal(0);
+    let anyOpenRemaining = true;
 
-    if (filledQty <= 0) {
+    for (let poll = 0; poll < 4; poll++) {
+      await new Promise((r) => setTimeout(r, 350));
+      const ob = await this.rest.getOrderBook();
+      const ownOrders = ob.filter((o) => submittedOrderIds.includes(o.norenordno));
+
+      filledQty = 0;
+      weightedFillVal = new Decimal(0);
+      anyOpenRemaining = false;
+
+      for (const ord of ownOrders) {
+        const fq = Math.max(0, Number(ord.fillshares || 0));
+        const px = ord.avgprc && Number(ord.avgprc) > 0 ? d(ord.avgprc) : limitBuyPrice;
+        filledQty += fq;
+        weightedFillVal = weightedFillVal.plus(px.mul(fq));
+        const st = ord.status.toUpperCase();
+        if (st === 'OPEN' || st === 'PENDING' || st === 'TRIGGER_PENDING') {
+          anyOpenRemaining = true;
+        }
+      }
+
+      if (!anyOpenRemaining && ownOrders.length === submittedOrderIds.length) {
+        break;
+      }
+    }
+
+    const avgFill = filledQty > 0 ? weightedFillVal.div(filledQty) : quote.lp;
+    const filledLots = Math.floor(filledQty / contract.lotSize);
+    const origSl = calculateStopLossPremium(avgFill.toNumber(), settings.stopLossPct);
+
+    if (filledQty <= 0 && !anyOpenRemaining) {
+      await prisma.orderSlice.updateMany({
+        where: { brokerOrderId: { in: submittedOrderIds } },
+        data: { status: 'REJECTED', completedAt: new Date() },
+      });
       return {
         executed: false,
-        reason: `Entry order(s) ${submittedOrderIds.join(', ')} submitted but not yet filled (delayed-fill poller active)`,
+        reason: `Entry order(s) ${submittedOrderIds.join(', ')} did not fill (rejected/canceled)`,
         contractSymbol: contract.tsym,
       };
     }
 
-    const filledLots = Math.floor(filledQty / contract.lotSize);
-    const origSl = calculateStopLossPremium(avgFill.toNumber(), settings.stopLossPct);
-
+    // Create Position immediately (even if partial/pending) and link our own OrderSlices so delayed fills auto-increment openQuantity
     const dbPos = await prisma.position.create({
       data: {
         idempotencyKey: baseKey,
@@ -1058,16 +1173,39 @@ export class ZebuLiveExecutionEngine {
       },
     });
 
-    await prisma.orderSlice.updateMany({
-      where: { brokerOrderId: { in: submittedOrderIds } },
-      data: {
-        positionId: dbPos.id,
-        filledQuantity: filledQty,
-        averagePrice: avgFill.toFixed(4),
-        status: 'COMPLETE',
-        completedAt: new Date(),
-      },
-    });
+    // Link our own OrderSlices to dbPos and sync each slice's exact status
+    const finalOb = await this.rest.getOrderBook();
+    const obMap = new Map(finalOb.map((o) => [o.norenordno, o]));
+    for (const ordId of submittedOrderIds) {
+      const ob = obMap.get(ordId);
+      const fq = ob ? Math.max(0, Number(ob.fillshares || 0)) : 0;
+      const st = ob ? ob.status.toUpperCase() : 'OPEN';
+      const sliceStatus =
+        st === 'COMPLETE'
+          ? 'COMPLETE'
+          : st === 'REJECTED'
+          ? 'REJECTED'
+          : st === 'CANCELED'
+          ? 'CANCELED'
+          : fq > 0
+          ? 'PARTIAL'
+          : 'OPEN';
+      await prisma.orderSlice.updateMany({
+        where: { brokerOrderId: ordId },
+        data: {
+          positionId: dbPos.id,
+          filledQuantity: fq,
+          averagePrice: ob?.avgprc && Number(ob.avgprc) > 0 ? d(ob.avgprc).toFixed(4) : avgFill.toFixed(4),
+          status: sliceStatus,
+          rejectionReason: ob?.rejreason || null,
+          completedAt: ['COMPLETE', 'REJECTED', 'CANCELED'].includes(sliceStatus) ? new Date() : null,
+        },
+      });
+    }
+
+    if (anyOpenRemaining) {
+      this.ensureDelayedFillLoop();
+    }
 
     await prisma.tradingSession.update({
       where: { id: session.id },
@@ -1224,6 +1362,44 @@ export class ZebuLiveExecutionEngine {
       };
 
       await this.executeSafeExitSequence(cached, reason, liveLtp);
+    }
+  }
+
+  /**
+   * Returns ONLY Overnight Bullet's own open LIVE/PAPER positions persisted in PostgreSQL.
+   * NEVER imports pre-existing external broker positions.
+   */
+  public async getLiveOpenPositionsFromDb(): Promise<LivePositionDTO[]> {
+    try {
+      const rows = await prisma.position.findMany({
+        where: { status: { in: ['OPEN', 'CLOSING'] } },
+        orderBy: { createdAt: 'desc' },
+      });
+      return rows.map((r) => ({
+        id: r.id,
+        index: r.index,
+        contractSymbol: r.contractSymbol,
+        optionType: r.optionType,
+        strike: r.strike,
+        expiry: r.expiryDate,
+        entryDate: r.entryDate,
+        entryTimeIst: r.entryTimeIst,
+        entryPremium: Number(r.entryPremium),
+        quantity: r.openQuantity,
+        lots: r.lots,
+        lotSize: r.lotSize,
+        originalStopLoss: Number(r.originalStopLoss),
+        currentPremium: Number(r.currentLtp),
+        unrealizedPnl: Number(r.unrealizedPnl),
+        unrealizedPnlPct: Number(r.unrealizedPnlPct),
+        nextScheduledAction: r.nextScheduledAction,
+        state: r.strategyState as StrategyState,
+        mode: r.mode,
+        slActive: r.slActive,
+        entryOrderId: r.idempotencyKey,
+      }));
+    } catch {
+      return [];
     }
   }
 }

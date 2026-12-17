@@ -1,6 +1,8 @@
 import { DashboardSummaryDTO, IndexEngineStatus, IndexSymbol } from '../../shared/types';
 import { store } from '../../database/store';
+import { prisma } from '../../database/prisma';
 import { executionEngine } from '../execution/execution.engine';
+import { zebuLiveEngine } from '../execution/zebu-execution.engine';
 import { zebuSessionService } from '../broker/zebu-session.service';
 import { realtimeCandleService } from '../market-data/realtime-candle.service';
 import { calculatePositionSizing } from '../strategy/strategy-rules';
@@ -16,7 +18,9 @@ export class DashboardService {
   public async getDashboardSummary(): Promise<DashboardSummaryDTO> {
     const state = store.getState();
     const settings = state.settings;
-    const openPositions = executionEngine.getOpenPositions();
+    const liveDbPositions = await zebuLiveEngine.getLiveOpenPositionsFromDb();
+    const paperPositions = executionEngine.getOpenPositions();
+    const openPositions = [...liveDbPositions, ...paperPositions];
     const ist = getIstParts();
     const zebu = await zebuSessionService.getStatus();
 
@@ -155,13 +159,66 @@ export class DashboardService {
   }
 
   /**
-   * Date-wise calendar aggregation of REAL executed trades (LIVE & PAPER only — excludes HISTORICAL_REPORT).
+   * Date-wise calendar aggregation of REAL executed trades (LIVE & PAPER only — excludes HISTORICAL_REPORT
+   * and NEVER includes any pre-existing external broker trades).
    */
-  public getTradeCalendar(month?: string) {
+  public async getTradeCalendar(month?: string) {
     const state = store.getState();
-    const realTrades = state.liveTrades.filter(
-      (t) => t.executionSource === 'LIVE' || t.executionSource === 'PAPER'
-    );
+    let dbLiveTrades: typeof state.liveTrades = [];
+    try {
+      const rows = await prisma.tradeRecord.findMany({
+        where: { executionSource: { in: ['LIVE', 'PAPER'] } },
+        orderBy: { createdAt: 'desc' },
+      });
+      dbLiveTrades = rows.map((r) => ({
+        id: r.id,
+        tradingDate: r.tradingDate,
+        exitDate: r.exitDate,
+        index: r.index,
+        expiry: r.expiryDate,
+        entryTimeIst: r.entryTimeIst,
+        exitTimeIst: r.exitTimeIst,
+        signalTimeIst: r.signalTimeIst,
+        indexSpotPrice: Number(r.indexSpotPrice),
+        dayOpenPrice: Number(r.dayOpenPrice),
+        optionContract: r.optionContract,
+        optionType: r.optionType,
+        strike: r.strike,
+        buyingPremium: Number(r.buyingPremium),
+        sellingPremium: Number(r.sellingPremium),
+        stopLossPremium: Number(r.stopLossPremium),
+        exitReason: r.exitReason as typeof state.liveTrades[number]['exitReason'],
+        optionPoints: Number(r.optionPoints),
+        highestIndexPrice: r.highestIndexPrice ? Number(r.highestIndexPrice) : null,
+        deepestIndexPrice: r.deepestIndexPrice ? Number(r.deepestIndexPrice) : null,
+        timeHighestReached: r.timeHighestReached,
+        timeDeepestReached: r.timeDeepestReached,
+        pnlPerLot: Number(r.pnlPerLot),
+        lots: r.lots,
+        lotSize: r.lotSize,
+        totalQuantity: r.totalQuantity,
+        amountInvested: Number(r.amountInvested),
+        grossPnl: Number(r.grossPnl),
+        totalBrokerage: Number(r.totalBrokerage),
+        totalStatutoryCharges: Number(r.totalStatutoryCharges),
+        totalCharges: Number(r.totalCharges),
+        netPnl: Number(r.netPnl),
+        returnPct: Number(r.returnPct),
+        capitalAfterTrade: Number(r.capitalAfterTrade),
+        executionSource: r.executionSource as 'LIVE' | 'PAPER',
+        dataStatus: 'COMPLETE',
+      }));
+    } catch {
+      dbLiveTrades = [];
+    }
+
+    const seen = new Set(dbLiveTrades.map((t) => t.id));
+    const realTrades = [
+      ...dbLiveTrades,
+      ...state.liveTrades.filter(
+        (t) => (t.executionSource === 'LIVE' || t.executionSource === 'PAPER') && !seen.has(t.id)
+      ),
+    ];
     const filtered = month
       ? realTrades.filter((t) => t.tradingDate.startsWith(month) || t.exitDate.startsWith(month))
       : realTrades;
