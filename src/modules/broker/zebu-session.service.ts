@@ -15,6 +15,7 @@ import {
 import { NorenWstpClient, norenWstpClient } from './noren-wstp.client';
 import { ttsSharedSessionService } from './tts-shared-session.service';
 import { env } from '../../config/env';
+import { store } from '../../database/store';
 
 export interface ZebuConnectionStatus {
   connected: boolean;
@@ -101,6 +102,17 @@ export class ZebuSessionService {
       limits = null;
     }
 
+    // Auto-sync untouched initial default capital (v1) to real live Zebu available margin
+    if (limits && limits.availableMargin.gt(0)) {
+      const st = store.getState();
+      if (st.settings.version === 1) {
+        const liveCap = limits.availableMargin.floor().toNumber();
+        st.settings.totalCapital = liveCap;
+        st.settings.startingCapital = liveCap;
+        store.persist();
+      }
+    }
+
     const encryptedSession = fernetEncrypt(JSON.stringify(shared.session));
     if (latest && latest.clientId === clientId) {
       const updated = await prisma.brokerAccount.update({
@@ -171,6 +183,17 @@ export class ZebuSessionService {
       limits = await this.rest.getLimits();
     } catch {
       limits = null;
+    }
+
+    // Auto-sync untouched initial default capital (v1) to real live Zebu available margin
+    if (limits && limits.availableMargin.gt(0)) {
+      const st = store.getState();
+      if (st.settings.version === 1) {
+        const liveCap = limits.availableMargin.floor().toNumber();
+        st.settings.totalCapital = liveCap;
+        st.settings.startingCapital = liveCap;
+        store.persist();
+      }
     }
 
     const account = await prisma.brokerAccount.create({
