@@ -12,7 +12,9 @@ import { zebuLiveEngine } from './modules/execution/zebu-execution.engine';
 
 async function bootstrap() {
   store.init();
-  await executionEngine.recoverOnStartup();
+  if (store.getState().settings.tradingMode === 'PAPER') {
+    await executionEngine.recoverOnStartup();
+  }
 
   const app = createApp();
   const server = http.createServer(app);
