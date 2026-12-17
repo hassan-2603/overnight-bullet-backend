@@ -1,6 +1,7 @@
 import cron, { ScheduledTask } from 'node-cron';
 import { store } from '../../database/store';
 import { executionEngine } from '../execution/execution.engine';
+import { zebuLiveEngine } from '../execution/zebu-execution.engine';
 import { marketDataService } from '../market-data/market-data.service';
 import { getIstParts, isTradingDay, IST_TIMEZONE } from '../../common/time';
 import { IndexSymbol } from '../../shared/types';
@@ -19,6 +20,20 @@ export class SchedulerService {
       async () => {
         const ist = getIstParts();
         if (!isTradingDay(ist.dateStr)) return;
+        const mode = store.getState().settings.tradingMode;
+
+        if (mode === 'LIVE') {
+          await zebuLiveEngine.activateNextDayStopLoss0915(ist.dateStr);
+          store.addSchedulerRecord({
+            jobName: 'SL_ACTIVATION_0915',
+            index: null,
+            scheduledFor: new Date().toISOString(),
+            status: 'SUCCESS',
+            message: `LIVE 09:15 IST SL-LMT / gap-down evaluation completed for ${ist.dateStr}`,
+          });
+          return;
+        }
+
         await executionEngine.reconcileWithBroker();
         const openPositions = executionEngine.getOpenPositions();
         for (const pos of openPositions) {
@@ -37,7 +52,7 @@ export class SchedulerService {
           index: null,
           scheduledFor: new Date().toISOString(),
           status: 'SUCCESS',
-          message: `Evaluated ${openPositions.length} open overnight position(s) at 09:15 IST`,
+          message: `PAPER evaluated ${openPositions.length} open overnight position(s) at 09:15 IST`,
         });
       },
       { timezone: IST_TIMEZONE }
@@ -49,6 +64,20 @@ export class SchedulerService {
       async () => {
         const ist = getIstParts();
         if (!isTradingDay(ist.dateStr)) return;
+        const mode = store.getState().settings.tradingMode;
+
+        if (mode === 'LIVE') {
+          await zebuLiveEngine.executeMandatoryExit0916(ist.dateStr);
+          store.addSchedulerRecord({
+            jobName: 'MANDATORY_EXIT_0916',
+            index: null,
+            scheduledFor: new Date().toISOString(),
+            status: 'SUCCESS',
+            message: `LIVE mandatory 09:16 IST 4-step Safe Exit completed for ${ist.dateStr}`,
+          });
+          return;
+        }
+
         const openPositions = executionEngine.getOpenPositions();
         for (const pos of openPositions) {
           const prem = marketDataService.getOptionPremium(pos.contractSymbol, pos.index);
@@ -65,7 +94,7 @@ export class SchedulerService {
           index: null,
           scheduledFor: new Date().toISOString(),
           status: 'SUCCESS',
-          message: `Executed mandatory 09:16 IST exit sweep across ${openPositions.length} position(s)`,
+          message: `PAPER executed mandatory 09:16 IST exit sweep across ${openPositions.length} position(s)`,
         });
       },
       { timezone: IST_TIMEZONE }
@@ -77,6 +106,35 @@ export class SchedulerService {
       async () => {
         const ist = getIstParts();
         if (!isTradingDay(ist.dateStr)) return;
+        const mode = store.getState().settings.tradingMode;
+
+        if (mode === 'LIVE') {
+          // Run NIFTY and SENSEX independently so one index can never block the other
+          await Promise.all(
+            (['NIFTY', 'SENSEX'] as IndexSymbol[]).map(async (index) => {
+              try {
+                const res = await zebuLiveEngine.executeLiveEntryForIndex(index, ist.dateStr);
+                store.addSchedulerRecord({
+                  jobName: 'DAILY_SIGNAL_1520',
+                  index,
+                  scheduledFor: new Date().toISOString(),
+                  status: res.executed ? 'SUCCESS' : 'SKIPPED',
+                  message: res.reason,
+                });
+              } catch (err) {
+                store.addSchedulerRecord({
+                  jobName: 'DAILY_SIGNAL_1520',
+                  index,
+                  scheduledFor: new Date().toISOString(),
+                  status: 'FAILED',
+                  message: (err as Error).message,
+                });
+              }
+            })
+          );
+          return;
+        }
+
         for (const index of ['NIFTY', 'SENSEX'] as IndexSymbol[]) {
           const quote = marketDataService.getSignalQuoteFromCandles(index, ist.dateStr);
           if (!quote) {
@@ -124,6 +182,7 @@ export class SchedulerService {
     return {
       running: this.running,
       timezone: IST_TIMEZONE,
+      tradingMode: store.getState().settings.tradingMode,
       jobs: [
         { name: 'SL_ACTIVATION_0915', cron: '15 9 * * 1-5', timeIst: '09:15 IST' },
         { name: 'MANDATORY_EXIT_0916', cron: '16 9 * * 1-5', timeIst: '09:16 IST' },

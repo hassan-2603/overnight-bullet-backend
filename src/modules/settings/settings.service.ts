@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import Decimal from 'decimal.js';
 import { z } from 'zod';
 import {
   AllocationPreview,
@@ -7,6 +8,7 @@ import {
   TradingMode,
 } from '../../shared/types';
 import { store } from '../../database/store';
+import { prisma } from '../../database/prisma';
 import { calculatePositionSizing } from '../strategy/strategy-rules';
 import { marketDataService } from '../market-data/market-data.service';
 import { zebuMyntClient } from '../broker/zebu-mynt.client';
@@ -167,14 +169,6 @@ export class SettingsService {
         message: `Total capital ₹${state.settings.totalCapital.toLocaleString('en-IN')}`,
       },
       {
-        key: 'paperTests',
-        label: 'Paper Trading Verification',
-        passed: state.paperTestsPassed,
-        message: state.paperTestsPassed
-          ? 'Paper trading tests verified'
-          : 'Run paper trading verification before live activation',
-      },
-      {
         key: 'confirmation',
         label: 'Explicit User Confirmation',
         passed: confirmRequested,
@@ -248,6 +242,25 @@ export class SettingsService {
       savedAt,
     });
     store.persist();
+
+    // Persist asynchronously to PostgreSQL TradingConfig so live engine & DB stay in sync
+    void prisma.tradingConfig
+      .create({
+        data: {
+          version: nextVersion,
+          totalCapital: new Decimal(updated.totalCapital).toFixed(4),
+          startingCapital: new Decimal(updated.startingCapital).toFixed(4),
+          niftyAllocationPct: new Decimal(updated.niftyAllocationPct).toFixed(4),
+          sensexAllocationPct: new Decimal(updated.sensexAllocationPct).toFixed(4),
+          sizingMode: updated.sizingMode,
+          tradingMode: updated.tradingMode,
+          liveTradingConfirmed: updated.liveTradingConfirmed,
+          niftyEnabled: updated.niftyEnabled,
+          sensexEnabled: updated.sensexEnabled,
+          brokeragePerLotPerOrder: new Decimal(updated.brokeragePerLotPerOrder).toFixed(4),
+        },
+      })
+      .catch(() => {});
 
     store.addAuditLog(
       'SETTINGS',

@@ -7,8 +7,17 @@ import {
   ZebuOrderBookEntry,
   zebuMyntClient,
 } from '../broker/zebu-mynt.client';
-import { NorenOrderUpdateEvent, NorenTickEvent } from '../broker/noren-wstp.client';
+import { NorenOrderUpdateEvent, NorenTickEvent, norenWstpClient } from '../broker/noren-wstp.client';
 import { calculateTradeCharges, calculateTradePnl } from '../charges/charges.service';
+import {
+  calculateAtmStrike,
+  calculatePositionSizing,
+  calculateStopLossPremium,
+  evaluateSignalDirection,
+} from '../strategy/strategy-rules';
+import { realtimeCandleService } from '../market-data/realtime-candle.service';
+import { zebuSessionService } from '../broker/zebu-session.service';
+import { store } from '../../database/store';
 import { getIstParts } from '../../common/time';
 
 export interface CachedOpenPosition {
@@ -798,6 +807,424 @@ export class ZebuLiveExecutionEngine {
       exitAvgPrice: exitAvgPrice.toNumber(),
       netPnl: pnl.netPnl,
     });
+  }
+
+  /**
+   * LIVE 15:20 IST ENTRY FOR A SINGLE INDEX (NIFTY or SENSEX independently):
+   * - Reads official 09:15 AM IST open & 15:19 close from live candles / TPSeries.
+   * - Evaluates Rule 2 (CE/PE) & Rule 3 (ATM 50/100).
+   * - Resolves exact live contract, official lotSize, freezeQty, tickSize from Zebu SearchScrip + GetSecurityInfo.
+   * - Fetches live option premium via GetQuotes & live margin via /Limits (with ₹0 BOD guard).
+   * - Calculates exact affordable lots (Rule 7), budget-safe LMT BUY price, and freeze slices.
+   * - Submits slices via rate-limited PlaceOrder, verifies fills via 2x200ms poll, persists Position in PostgreSQL,
+   *   and subscribes live option ticks on NorenWSTP.
+   */
+  public async executeLiveEntryForIndex(
+    index: IndexSymbol,
+    tradingDate: string
+  ): Promise<{ executed: boolean; reason: string; contractSymbol?: string; lots?: number; qty?: number }> {
+    const settings = store.getState().settings;
+    const enabled = index === 'NIFTY' ? settings.niftyEnabled : settings.sensexEnabled;
+    if (!enabled) {
+      return { executed: false, reason: `${index} disabled in settings` };
+    }
+
+    if (!this.rest.isAuthenticated()) {
+      return { executed: false, reason: 'Zebu MYNT session is not connected' };
+    }
+
+    // Prevent duplicate open/closing position for this index
+    const existing = await prisma.position.findFirst({
+      where: {
+        index,
+        status: { in: ['OPEN', 'CLOSING'] },
+      },
+    });
+    if (existing) {
+      return {
+        executed: false,
+        reason: `Active ${existing.status} position already exists for ${index} (${existing.contractSymbol})`,
+      };
+    }
+
+    // 1. Verify live available margin (enforces morning ₹0 BOD guard)
+    const limits = await zebuSessionService.verifyLiveAvailableMargin(tradingDate);
+    const effectiveCapital = Decimal.min(d(settings.totalCapital), limits.availableMargin).toNumber();
+    if (effectiveCapital <= 0) {
+      return { executed: false, reason: 'Effective trading capital is ₹0' };
+    }
+
+    // 2. Official 09:15 AM IST open (NEVER login-time LTP)
+    let open0915 = realtimeCandleService.getOfficial0915Open(index, tradingDate);
+    if (!open0915) {
+      open0915 = await this.rest.fetchOfficial0915Open({ index, tradingDate });
+    }
+    if (!open0915) {
+      return { executed: false, reason: `Official 09:15 AM IST open unavailable for ${index} on ${tradingDate}` };
+    }
+
+    // 3. Official 15:19 candle close (minuteIndex === 364)
+    await realtimeCandleService.backfillTodayFromTpSeries();
+    const bars = realtimeCandleService.getTodayCandles(index);
+    const bar1519 =
+      bars.find((b) => b.minuteIndex === 364) ||
+      [...bars].reverse().find((b) => b.minuteIndex <= 364);
+    const close1519 = bar1519?.close ?? realtimeCandleService.getLatestSpotLtp(index);
+    if (!close1519) {
+      return { executed: false, reason: `15:19 close unavailable for ${index} on ${tradingDate}` };
+    }
+
+    // 4. Rule 2 (CE/PE) & Rule 3 (ATM 50/100)
+    const optionType = evaluateSignalDirection(open0915.toNumber(), close1519.toNumber());
+    const strikeStep = index === 'NIFTY' ? settings.niftyStrikeStep : settings.sensexStrikeStep;
+    const atmStrike = calculateAtmStrike(index, close1519.toNumber(), strikeStep);
+
+    // 5. Rule 4: Resolve exact live contract & official lotSize / freezeQty from Zebu
+    const contract = await this.rest.resolveOptionContract({
+      index,
+      strike: atmStrike,
+      optionType,
+      tradingDate,
+    });
+    if (!contract) {
+      return {
+        executed: false,
+        reason: `No valid upcoming weekly contract found on Zebu for ${index} ${atmStrike} ${optionType}`,
+      };
+    }
+
+    // 6. Fetch live option LTP via GetQuotes
+    const quote = await this.rest.getQuotes(contract.exchange, contract.token);
+    if (quote.lp.lte(0)) {
+      return { executed: false, reason: `Invalid live option quote (₹${quote.lp.toFixed(2)}) for ${contract.tsym}` };
+    }
+
+    // 7. Rule 7: Calculate affordable lots using official Zebu lotSize
+    const allocPct = index === 'NIFTY' ? settings.niftyAllocationPct : settings.sensexAllocationPct;
+    const sizing = calculatePositionSizing({
+      currentCapital: effectiveCapital,
+      startingCapital: settings.startingCapital,
+      allocationPct: allocPct,
+      sizingMode: settings.sizingMode,
+      optionPremium: quote.lp.toNumber(),
+      lotSize: contract.lotSize,
+    });
+
+    if (sizing.affordableLots < 1) {
+      return { executed: false, reason: sizing.skipReason || 'Insufficient allocation for 1 lot' };
+    }
+
+    // 8. Budget-safe marketable LMT BUY price + freeze slices
+    const limitBuyPrice = computeBudgetSafeBuyLimitPrice({
+      refreshedLtp: quote.lp,
+      bufferPct: 2,
+      allocationBudget: sizing.allocationAmount,
+      quantity: sizing.totalQuantity,
+      lots: sizing.affordableLots,
+      lotSize: contract.lotSize,
+      index,
+      tickSize: contract.tickSize,
+    });
+
+    const baseKey = `LIVE_ENTRY:${index}:${tradingDate}:${contract.tsym}`;
+    const slices = buildFreezeSlices({
+      index,
+      totalQuantity: sizing.totalQuantity,
+      lotSize: contract.lotSize,
+      freezeQty: contract.freezeQty,
+      baseIdempotencyKey: baseKey,
+    });
+
+    const session = await prisma.tradingSession.upsert({
+      where: { tradingDate_index: { tradingDate, index } },
+      update: {
+        state: 'ENTRY_PENDING',
+        mode: 'LIVE',
+        openingReference: open0915.toFixed(4),
+        close1519: close1519.toFixed(4),
+        signalDirection: optionType,
+        selectedStrike: atmStrike,
+        selectedExpiry: contract.expiryDate,
+        contractSymbol: contract.tsym,
+        exchange: contract.exchange,
+        token: contract.token,
+        lockedAvailableMargin: limits.availableMargin.toFixed(4),
+        allocatedCapital: new Decimal(sizing.allocationAmount).toFixed(4),
+      },
+      create: {
+        tradingDate,
+        index,
+        state: 'ENTRY_PENDING',
+        mode: 'LIVE',
+        openingReference: open0915.toFixed(4),
+        close1519: close1519.toFixed(4),
+        signalDirection: optionType,
+        selectedStrike: atmStrike,
+        selectedExpiry: contract.expiryDate,
+        contractSymbol: contract.tsym,
+        exchange: contract.exchange,
+        token: contract.token,
+        lockedAvailableMargin: limits.availableMargin.toFixed(4),
+        allocatedCapital: new Decimal(sizing.allocationAmount).toFixed(4),
+      },
+    });
+
+    const submittedOrderIds: string[] = [];
+    for (const slice of slices) {
+      const res = await this.rest.placeOrder({
+        exch: contract.exchange,
+        tsym: contract.tsym,
+        qty: slice.quantity,
+        prc: limitBuyPrice,
+        trantype: 'B',
+        prctyp: 'LMT',
+        remarks: slice.idempotencyKey,
+      });
+      submittedOrderIds.push(res.norenordno);
+
+      await prisma.orderSlice.create({
+        data: {
+          idempotencyKey: slice.idempotencyKey,
+          brokerOrderId: res.norenordno,
+          index,
+          exchange: contract.exchange,
+          contractSymbol: contract.tsym,
+          token: contract.token,
+          side: 'BUY',
+          purpose: 'ENTRY',
+          priceType: 'LMT',
+          productType: 'M',
+          quantity: slice.quantity,
+          lots: slice.lots,
+          lotSize: contract.lotSize,
+          limitPrice: limitBuyPrice.toFixed(4),
+          status: 'OPEN',
+          mode: 'LIVE',
+          submittedAt: new Date(),
+        },
+      });
+    }
+
+    // 9. Fast 2 x 200ms parallel poll to verify actual fills
+    await this.pollAfterEntrySubmission();
+    const posBook = await this.rest.getPositionBook();
+    const bp = posBook.find((p) => p.tsym === contract.tsym && p.exch === contract.exchange);
+    const filledQty = bp ? Math.max(0, Number(bp.netqty || 0)) : 0;
+    const avgFill = bp?.daybuyavgprc && Number(bp.daybuyavgprc) > 0 ? d(bp.daybuyavgprc) : quote.lp;
+
+    if (filledQty <= 0) {
+      return {
+        executed: false,
+        reason: `Entry order(s) ${submittedOrderIds.join(', ')} submitted but not yet filled (delayed-fill poller active)`,
+        contractSymbol: contract.tsym,
+      };
+    }
+
+    const filledLots = Math.floor(filledQty / contract.lotSize);
+    const origSl = calculateStopLossPremium(avgFill.toNumber(), settings.stopLossPct);
+
+    const dbPos = await prisma.position.create({
+      data: {
+        idempotencyKey: baseKey,
+        sessionId: session.id,
+        index,
+        exchange: contract.exchange,
+        token: contract.token,
+        contractSymbol: contract.tsym,
+        displayName: contract.dname,
+        optionType,
+        strike: atmStrike,
+        expiryDate: contract.expiryDate,
+        entryDate: tradingDate,
+        entryTimeIst: settings.evaluationTimeIst,
+        entryPremium: avgFill.toFixed(4),
+        originalStopLoss: new Decimal(origSl).toFixed(4),
+        activeStopLoss: new Decimal(origSl).toFixed(4),
+        currentLtp: avgFill.toFixed(4),
+        lots: filledLots,
+        lotSize: contract.lotSize,
+        freezeQty: contract.freezeQty,
+        tickSize: contract.tickSize.toFixed(4),
+        quantity: filledQty,
+        openQuantity: filledQty,
+        slCoveredQty: 0,
+        status: 'OPEN',
+        strategyState: 'OVERNIGHT_HOLD',
+        mode: 'LIVE',
+        slActive: false, // Rule 6: Inactive overnight!
+        dayOpenPrice: open0915.toFixed(4),
+        indexSpotPrice: close1519.toFixed(4),
+        nextScheduledAction: `Hold overnight · 30% SL (₹${origSl.toFixed(2)}) activates 09:15 IST next day`,
+      },
+    });
+
+    await prisma.orderSlice.updateMany({
+      where: { brokerOrderId: { in: submittedOrderIds } },
+      data: {
+        positionId: dbPos.id,
+        filledQuantity: filledQty,
+        averagePrice: avgFill.toFixed(4),
+        status: 'COMPLETE',
+        completedAt: new Date(),
+      },
+    });
+
+    await prisma.tradingSession.update({
+      where: { id: session.id },
+      data: { state: 'OVERNIGHT_HOLD' },
+    });
+
+    this.cachePosition({
+      id: dbPos.id,
+      index,
+      exchange: contract.exchange,
+      token: contract.token,
+      contractSymbol: contract.tsym,
+      optionType,
+      strike: atmStrike,
+      expiryDate: contract.expiryDate,
+      entryDate: tradingDate,
+      entryPremium: avgFill,
+      originalStopLoss: new Decimal(origSl),
+      activeStopLoss: new Decimal(origSl),
+      currentLtp: avgFill,
+      lotSize: contract.lotSize,
+      freezeQty: contract.freezeQty,
+      tickSize: contract.tickSize,
+      openQuantity: filledQty,
+      slCoveredQty: 0,
+      status: 'OPEN',
+      slActive: false,
+      lastDbSyncMs: Date.now(),
+    });
+
+    // Subscribe option token on NorenWSTP for real-time ticks
+    await norenWstpClient.subscribeTokens([`${contract.exchange}|${contract.token}`]);
+
+    return {
+      executed: true,
+      reason: `LIVE entry filled: ${contract.tsym} (${filledLots} lots / ${filledQty} qty @ ₹${avgFill.toFixed(2)})`,
+      contractSymbol: contract.tsym,
+      lots: filledLots,
+      qty: filledQty,
+    };
+  }
+
+  /**
+   * LIVE 09:15 IST NEXT-DAY STOP-LOSS ACTIVATION & GAP-DOWN CHECK (Rule 6):
+   * - Case A: 09:15 open <= originalStopLoss -> immediate 4-Step Safe Exit (GAP_DOWN_STOP_LOSS).
+   * - Case B: 09:15 open > originalStopLoss  -> place exchange-side freeze-sliced SL-LMT & monitor backup software SL.
+   */
+  public async activateNextDayStopLoss0915(tradingDate: string): Promise<void> {
+    if (!this.rest.isAuthenticated()) return;
+    await this.hydrateCacheFromDb();
+    await this.reconcileScopedPositions();
+
+    const openRows = await prisma.position.findMany({
+      where: { status: 'OPEN', mode: 'LIVE', entryDate: { lt: tradingDate } },
+    });
+
+    for (const r of openRows) {
+      const quote = await this.rest.getQuotes(r.exchange, r.token);
+      const openLtp = quote.lp;
+      const origSl = d(r.originalStopLoss);
+
+      const cached: CachedOpenPosition = {
+        id: r.id,
+        index: r.index,
+        exchange: r.exchange,
+        token: r.token,
+        contractSymbol: r.contractSymbol,
+        optionType: r.optionType,
+        strike: r.strike,
+        expiryDate: r.expiryDate,
+        entryDate: r.entryDate,
+        entryPremium: d(r.entryPremium),
+        originalStopLoss: origSl,
+        activeStopLoss: origSl,
+        currentLtp: openLtp,
+        lotSize: r.lotSize,
+        freezeQty: r.freezeQty,
+        tickSize: d(r.tickSize),
+        openQuantity: r.openQuantity,
+        slCoveredQty: r.slCoveredQty,
+        status: 'OPEN',
+        slActive: true,
+        lastDbSyncMs: Date.now(),
+      };
+
+      await prisma.position.update({
+        where: { id: r.id },
+        data: { slActive: true, strategyState: 'EXIT_MONITORING', currentLtp: openLtp.toFixed(4) },
+      });
+      this.cachePosition(cached);
+
+      // Case A: Gap-down open at or below SL -> immediate Safe Exit at actual market price
+      if (openLtp.lte(origSl)) {
+        await this.executeSafeExitSequence(cached, 'GAP_DOWN_STOP_LOSS', openLtp);
+      } else {
+        // Case B: Place exchange-side freeze-sliced SL-LMT (inner ₹5 offset) + subscribe live ticks
+        await this.ensureExchangeSlCoverage({
+          positionId: r.id,
+          index: r.index,
+          exchange: r.exchange,
+          token: r.token,
+          contractSymbol: r.contractSymbol,
+          filledQty: r.openQuantity,
+          activeSlCoveredQty: r.slCoveredQty,
+          exactSl: origSl,
+          lotSize: r.lotSize,
+          freezeQty: r.freezeQty,
+          tickSize: d(r.tickSize),
+          mode: 'LIVE',
+        });
+        await norenWstpClient.subscribeTokens([`${r.exchange}|${r.token}`]);
+      }
+    }
+  }
+
+  /**
+   * LIVE 09:16 IST MANDATORY MARKET EXIT (Rule 6):
+   * Executes the 4-Step Safe Exit Sequence for any remaining OPEN live positions.
+   */
+  public async executeMandatoryExit0916(tradingDate: string): Promise<void> {
+    if (!this.rest.isAuthenticated()) return;
+    const openRows = await prisma.position.findMany({
+      where: { status: 'OPEN', mode: 'LIVE', entryDate: { lt: tradingDate } },
+    });
+
+    for (const r of openRows) {
+      const quote = await this.rest.getQuotes(r.exchange, r.token);
+      const liveLtp = quote.lp;
+      const entryPrem = d(r.entryPremium);
+      const reason: ExitReason = liveLtp.gt(entryPrem) ? 'PROFIT' : 'LOSS';
+
+      const cached: CachedOpenPosition = {
+        id: r.id,
+        index: r.index,
+        exchange: r.exchange,
+        token: r.token,
+        contractSymbol: r.contractSymbol,
+        optionType: r.optionType,
+        strike: r.strike,
+        expiryDate: r.expiryDate,
+        entryDate: r.entryDate,
+        entryPremium: entryPrem,
+        originalStopLoss: d(r.originalStopLoss),
+        activeStopLoss: d(r.activeStopLoss),
+        currentLtp: liveLtp,
+        lotSize: r.lotSize,
+        freezeQty: r.freezeQty,
+        tickSize: d(r.tickSize),
+        openQuantity: r.openQuantity,
+        slCoveredQty: r.slCoveredQty,
+        status: 'OPEN',
+        slActive: true,
+        lastDbSyncMs: Date.now(),
+      };
+
+      await this.executeSafeExitSequence(cached, reason, liveLtp);
+    }
   }
 }
 

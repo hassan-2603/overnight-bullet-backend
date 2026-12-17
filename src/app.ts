@@ -15,8 +15,15 @@ import { backtestingService } from './modules/backtesting/backtesting.service';
 import { schedulerService } from './modules/scheduler/scheduler.service';
 import { authService } from './modules/authentication/auth.service';
 import { zebuSessionService } from './modules/broker/zebu-session.service';
+import { zebuMyntClient } from './modules/broker/zebu-mynt.client';
 import { zebuLiveEngine } from './modules/execution/zebu-execution.engine';
 import { realtimeCandleService } from './modules/market-data/realtime-candle.service';
+import {
+  calculateAtmStrike,
+  calculatePositionSizing,
+  evaluateSignalDirection,
+} from './modules/strategy/strategy-rules';
+import { getIstParts } from './common/time';
 import { PLAYBOOK_RULES } from './shared/constants';
 import { ExitReason, IndexSymbol, OptionType, SizingMode } from './shared/types';
 import { wsHub } from './modules/websockets/ws.hub';
@@ -342,6 +349,79 @@ export function createApp() {
     try {
       const result = await zebuLiveEngine.reconcileScopedPositions();
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Read-only Live Dry-Run: resolves today's exact NIFTY & SENSEX weekly contracts, official lot sizes, freeze qty & live option premiums (ZERO orders placed)
+  app.get('/api/execution/live-dry-run', async (_req, res, next) => {
+    try {
+      const ist = getIstParts();
+      const settings = store.getState().settings;
+      const limits = await zebuSessionService.verifyLiveAvailableMargin(ist.dateStr);
+      const effectiveCap = Math.min(settings.totalCapital, limits.availableMargin.toNumber());
+
+      const results: Record<string, unknown> = {};
+      for (const index of ['NIFTY', 'SENSEX'] as IndexSymbol[]) {
+        const open0915 =
+          realtimeCandleService.getOfficial0915Open(index, ist.dateStr) ||
+          (await zebuMyntClient.fetchOfficial0915Open({ index, tradingDate: ist.dateStr }));
+        const ltp = realtimeCandleService.getLatestSpotLtp(index);
+        if (!open0915 || !ltp) {
+          results[index] = { ready: false, reason: 'Missing live 09:15 open or spot LTP' };
+          continue;
+        }
+        const optType = evaluateSignalDirection(open0915.toNumber(), ltp.toNumber());
+        const strike = calculateAtmStrike(index, ltp.toNumber());
+        const contract = await zebuMyntClient.resolveOptionContract({
+          index,
+          strike,
+          optionType: optType,
+          tradingDate: ist.dateStr,
+        });
+        if (!contract) {
+          results[index] = { ready: false, reason: `Contract not found for ${index} ${strike} ${optType}` };
+          continue;
+        }
+        const quote = await zebuMyntClient.getQuotes(contract.exchange, contract.token);
+        const allocPct = index === 'NIFTY' ? settings.niftyAllocationPct : settings.sensexAllocationPct;
+        const sizing = calculatePositionSizing({
+          currentCapital: effectiveCap,
+          startingCapital: settings.startingCapital,
+          allocationPct: allocPct,
+          sizingMode: settings.sizingMode,
+          optionPremium: quote.lp.toNumber(),
+          lotSize: contract.lotSize,
+        });
+        results[index] = {
+          ready: true,
+          tradingDate: ist.dateStr,
+          open0915: open0915.toNumber(),
+          currentSpot: ltp.toNumber(),
+          direction: optType,
+          atmStrike: strike,
+          exchange: contract.exchange,
+          tsym: contract.tsym,
+          dname: contract.dname,
+          expiryDate: contract.expiryDate,
+          officialLotSize: contract.lotSize,
+          freezeQty: contract.freezeQty,
+          liveOptionPremium: quote.lp.toNumber(),
+          allocationAmount: sizing.allocationAmount,
+          affordableLots: sizing.affordableLots,
+          totalQuantity: sizing.totalQuantity,
+          estimatedInvested: sizing.amountInvested,
+        };
+      }
+
+      res.json({
+        tradingMode: settings.tradingMode,
+        savedTotalCapital: settings.totalCapital,
+        liveAvailableMargin: limits.availableMargin.toNumber(),
+        effectiveCapital: effectiveCap,
+        indices: results,
+      });
     } catch (err) {
       next(err);
     }
