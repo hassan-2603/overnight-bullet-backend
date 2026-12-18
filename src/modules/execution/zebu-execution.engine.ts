@@ -508,39 +508,55 @@ export class ZebuLiveExecutionEngine {
         });
 
         for (const slice of slices) {
-          const res = await this.rest.placeOrder({
-            exch: pos.exchange,
-            tsym: pos.contractSymbol,
-            qty: slice.quantity,
-            prc: limitSellPrice,
-            trantype: 'S',
-            prctyp: 'LMT',
-            remarks: slice.idempotencyKey,
-          });
+          try {
+            const res = await this.rest.placeOrder({
+              exch: pos.exchange,
+              tsym: pos.contractSymbol,
+              qty: slice.quantity,
+              prc: limitSellPrice,
+              trantype: 'S',
+              prctyp: 'LMT',
+              remarks: slice.idempotencyKey,
+            });
 
-          await prisma.orderSlice.create({
-            data: {
-              idempotencyKey: slice.idempotencyKey,
-              positionId: pos.id,
-              brokerOrderId: res.norenordno,
-              index: pos.index,
-              exchange: pos.exchange,
-              contractSymbol: pos.contractSymbol,
-              token: pos.token,
-              side: 'SELL',
-              purpose: 'EXIT',
-              priceType: 'LMT',
-              productType: 'M',
-              quantity: slice.quantity,
-              lots: slice.lots,
-              lotSize: pos.lotSize,
-              limitPrice: limitSellPrice.toFixed(4),
-              status: 'OPEN',
-              mode: 'LIVE',
-              attemptNumber: attempt,
-              submittedAt: new Date(),
-            },
-          });
+            await prisma.orderSlice.create({
+              data: {
+                idempotencyKey: slice.idempotencyKey,
+                positionId: pos.id,
+                brokerOrderId: res.norenordno,
+                index: pos.index,
+                exchange: pos.exchange,
+                contractSymbol: pos.contractSymbol,
+                token: pos.token,
+                side: 'SELL',
+                purpose: 'EXIT',
+                priceType: 'LMT',
+                productType: 'M',
+                quantity: slice.quantity,
+                lots: slice.lots,
+                lotSize: pos.lotSize,
+                limitPrice: limitSellPrice.toFixed(4),
+                status: 'OPEN',
+                mode: 'LIVE',
+                attemptNumber: attempt,
+                submittedAt: new Date(),
+              },
+            });
+          } catch (sliceErr) {
+            // Log transient slice error and continue; PositionBook check + next attempt will close any remaining qty
+            await prisma.executionLog
+              .create({
+                data: {
+                  level: 'WARN',
+                  category: 'EXIT',
+                  action: 'EXIT_SLICE_ERROR',
+                  entityType: 'Position',
+                  entityId: pos.id,
+                  message: `Attempt ${attempt} slice (${slice.quantity} qty) error for ${pos.contractSymbol}: ${(sliceErr as Error).message}`,
+                },
+              })
+              .catch(() => {});
+          }
         }
 
         // Allow 400ms for exchange fills to settle before verifying PositionBook
@@ -594,6 +610,17 @@ export class ZebuLiveExecutionEngine {
         exitAvgPrice: null,
         remainingBrokerQty: remainingQty,
       };
+    } catch (exitErr) {
+      // Never leave position stuck in CLOSING if an unexpected error aborted the exit
+      pos.status = 'OPEN';
+      this.cachePosition(pos);
+      await prisma.position
+        .update({
+          where: { id: pos.id },
+          data: { status: 'OPEN', strategyState: 'RECONCILIATION_REQUIRED' },
+        })
+        .catch(() => {});
+      throw exitErr;
     } finally {
       this.isExitInProgress = false;
     }
