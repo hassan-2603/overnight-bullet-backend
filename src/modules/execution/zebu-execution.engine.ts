@@ -30,6 +30,7 @@ export interface CachedOpenPosition {
   strike: number;
   expiryDate: string;
   entryDate: string;
+  exitTimeIst?: string;
   entryPremium: Decimal;
   originalStopLoss: Decimal;
   activeStopLoss: Decimal;
@@ -174,6 +175,7 @@ export class ZebuLiveExecutionEngine {
         strike: r.strike,
         expiryDate: r.expiryDate,
         entryDate: r.entryDate,
+        exitTimeIst: r.exitTimeIst,
         entryPremium: d(r.entryPremium),
         originalStopLoss: d(r.originalStopLoss),
         activeStopLoss: d(r.activeStopLoss),
@@ -462,17 +464,21 @@ export class ZebuLiveExecutionEngine {
         };
       }
 
-      // STEP 4: Sell ONLY Math.min(localOpenQty, brokerNetQty) in freeze slices with marketable LMT SELL
-      let remainingQty = Math.min(pos.openQuantity, brokerNetQty);
+      // STEP 4: Sell ONLY Math.min(localOpenQty, brokerNetQty) in freeze slices with marketable LMT SELL.
+      // Track fills strictly against THIS leg's targetSellQty so a 09:16 SENSEX exit NEVER touches a 09:20 SENSEX leg on the same tsym!
+      const targetSellQty = Math.min(pos.openQuantity, brokerNetQty);
+      let remainingQty = targetSellQty;
       let finalExitAvg = liveLtp;
+      const submittedExitOrderIds = new Set<string>();
 
       let attemptLtp = liveLtp;
       for (let attempt = 1; attempt <= 3 && remainingQty > 0; attempt++) {
-        // Before any retry (attempt >= 2), cancel lingering SELL orders & re-verify live PositionBook netqty
-        // so a slice that finished filling during the 1s wait can NEVER be double-sold into a short position
+        // Before any retry (attempt >= 2), cancel lingering SELL orders belonging to THIS exit & re-verify fills
         if (attempt > 1) {
           const retryOrders = await this.rest.getOrderBook();
-          for (const ord of retryOrders.filter(isPendingSell)) {
+          for (const ord of retryOrders.filter(
+            (o) => isPendingSell(o) && submittedExitOrderIds.has(o.norenordno)
+          )) {
             try {
               await this.rest.cancelOrder(ord.norenordno);
             } catch {
@@ -480,15 +486,23 @@ export class ZebuLiveExecutionEngine {
             }
           }
           await new Promise((r) => setTimeout(r, 200));
-          const retryPb = await this.rest.getPositionBook();
+          const [retryOb, retryPb] = await Promise.all([
+            this.rest.getOrderBook(),
+            this.rest.getPositionBook(),
+          ]);
           const retryBp = retryPb.find(
             (p) => p.tsym === pos.contractSymbol && p.exch === pos.exchange
           );
           const retryNet = retryBp ? Math.max(0, Number(retryBp.netqty || 0)) : 0;
+          const ownFilledRetry = retryOb
+            .filter((o) => submittedExitOrderIds.has(o.norenordno))
+            .reduce((acc, o) => acc + Math.max(0, Number(o.fillshares || 0)), 0);
+          const brokerReducedRetry = Math.max(0, brokerNetQty - retryNet);
+          const soldSoFarRetry = Math.max(ownFilledRetry, brokerReducedRetry);
           if (retryBp?.daysellavgprc && Number(retryBp.daysellavgprc) > 0) {
             finalExitAvg = d(retryBp.daysellavgprc);
           }
-          remainingQty = Math.min(pos.openQuantity, retryNet);
+          remainingQty = Math.min(Math.max(0, targetSellQty - soldSoFarRetry), retryNet);
           if (remainingQty <= 0) break;
 
           const refreshedQuote = await this.rest.getQuotes(pos.exchange, pos.token).catch(() => null);
@@ -518,6 +532,7 @@ export class ZebuLiveExecutionEngine {
               prctyp: 'LMT',
               remarks: slice.idempotencyKey,
             });
+            submittedExitOrderIds.add(res.norenordno);
 
             await prisma.orderSlice.create({
               data: {
@@ -559,11 +574,11 @@ export class ZebuLiveExecutionEngine {
           }
         }
 
-        // Allow 400ms for exchange fills to settle before verifying PositionBook
+        // Allow 400ms for exchange fills to settle before verifying OrderBook + PositionBook
         await new Promise((r) => setTimeout(r, 400));
 
         // Verify actual fills via OrderBook + TradeBook + PositionBook
-        const [, , pbAfter] = await Promise.all([
+        const [obAfter, , pbAfter] = await Promise.all([
           this.rest.getOrderBook(),
           this.rest.getTradeBook(),
           this.rest.getPositionBook(),
@@ -572,11 +587,28 @@ export class ZebuLiveExecutionEngine {
           (p) => p.tsym === pos.contractSymbol && p.exch === pos.exchange
         );
         const remAfter = bpAfter ? Math.max(0, Number(bpAfter.netqty || 0)) : 0;
-        if (bpAfter?.daysellavgprc && Number(bpAfter.daysellavgprc) > 0) {
+
+        // Compute fills strictly for THIS exit's orders + broker netqty reduction (safe for 2 legs on same tsym)
+        const ownExitOrders = obAfter.filter((o) => submittedExitOrderIds.has(o.norenordno));
+        let ownFilledQty = 0;
+        let ownWeightedVal = new Decimal(0);
+        for (const o of ownExitOrders) {
+          const fq = Math.max(0, Number(o.fillshares || 0));
+          ownFilledQty += fq;
+          if (fq > 0 && o.avgprc && Number(o.avgprc) > 0) {
+            ownWeightedVal = ownWeightedVal.plus(d(o.avgprc).mul(fq));
+          }
+        }
+        if (ownFilledQty > 0 && ownWeightedVal.gt(0)) {
+          finalExitAvg = ownWeightedVal.div(ownFilledQty);
+        } else if (bpAfter?.daysellavgprc && Number(bpAfter.daysellavgprc) > 0) {
           finalExitAvg = d(bpAfter.daysellavgprc);
         }
 
-        remainingQty = Math.min(pos.openQuantity, remAfter);
+        const brokerReducedBy = Math.max(0, brokerNetQty - remAfter);
+        const soldSoFar = Math.max(ownFilledQty, brokerReducedBy);
+        remainingQty = Math.min(Math.max(0, targetSellQty - soldSoFar), remAfter);
+
         if (remainingQty > 0 && attempt < 3) {
           await new Promise((r) => setTimeout(r, 1000));
         }
@@ -973,29 +1005,51 @@ export class ZebuLiveExecutionEngine {
    */
   public async executeLiveEntryForIndex(
     index: IndexSymbol,
-    tradingDate: string
+    tradingDate: string,
+    exitTimeIst: '09:16' | '09:20' = '09:16'
   ): Promise<{ executed: boolean; reason: string; contractSymbol?: string; lots?: number; qty?: number }> {
     const settings = store.getState().settings;
-    const enabled = index === 'NIFTY' ? settings.niftyEnabled : settings.sensexEnabled;
+    const isSensex0920 = index === 'SENSEX' && exitTimeIst === '09:20';
+    const enabled = isSensex0920
+      ? (settings.sensex0920Enabled ?? true)
+      : index === 'NIFTY'
+      ? settings.niftyEnabled
+      : settings.sensexEnabled;
     if (!enabled) {
-      return { executed: false, reason: `${index} disabled in settings` };
+      return {
+        executed: false,
+        reason: `${isSensex0920 ? 'SENSEX 09:20' : index} disabled in settings`,
+      };
+    }
+
+    const allocPct = isSensex0920
+      ? (settings.sensex0920AllocationPct ?? 0)
+      : index === 'NIFTY'
+      ? settings.niftyAllocationPct
+      : settings.sensexAllocationPct;
+    if (allocPct <= 0) {
+      return {
+        executed: false,
+        reason: `${isSensex0920 ? 'SENSEX 09:20' : index} allocation is 0%`,
+      };
     }
 
     if (!this.rest.isAuthenticated()) {
       return { executed: false, reason: 'Zebu MYNT session is not connected' };
     }
 
-    // Prevent duplicate open/closing position for this index
+    // Prevent duplicate open/closing position for this specific index + exitTimeIst leg
     const existing = await prisma.position.findFirst({
       where: {
         index,
+        exitTimeIst,
         status: { in: ['OPEN', 'CLOSING'] },
       },
     });
     if (existing) {
       return {
         executed: false,
-        reason: `Active ${existing.status} position already exists for ${index} (${existing.contractSymbol})`,
+        reason: `Active ${existing.status} position already exists for ${isSensex0920 ? 'SENSEX 09:20' : index} (${existing.contractSymbol})`,
       };
     }
 
@@ -1051,8 +1105,7 @@ export class ZebuLiveExecutionEngine {
       return { executed: false, reason: `Invalid live option quote (₹${quote.lp.toFixed(2)}) for ${contract.tsym}` };
     }
 
-    // 7. Rule 7: Calculate affordable lots using +2% marketable buffer price so all slices fill cleanly without exceeding 20% budget
-    const allocPct = index === 'NIFTY' ? settings.niftyAllocationPct : settings.sensexAllocationPct;
+    // 7. Rule 7: Calculate affordable lots using +2% marketable buffer price so all slices fill cleanly without exceeding budget
     const bufferedPremium = roundToTick(quote.lp.mul('1.02'), contract.tickSize);
     const sizing = calculatePositionSizing({
       currentCapital: effectiveCapital,
@@ -1079,7 +1132,9 @@ export class ZebuLiveExecutionEngine {
       tickSize: contract.tickSize,
     });
 
-    const baseKey = `LIVE_ENTRY:${index}:${tradingDate}:${contract.tsym}`;
+    const baseKey = isSensex0920
+      ? `LIVE_ENTRY:SENSEX_0920:${tradingDate}:${contract.tsym}`
+      : `LIVE_ENTRY:${index}:${tradingDate}:${contract.tsym}`;
     const slices = buildFreezeSlices({
       index,
       totalQuantity: sizing.totalQuantity,
@@ -1219,6 +1274,7 @@ export class ZebuLiveExecutionEngine {
         expiryDate: contract.expiryDate,
         entryDate: tradingDate,
         entryTimeIst: settings.evaluationTimeIst,
+        exitTimeIst,
         entryPremium: avgFill.toFixed(4),
         originalStopLoss: '0.0000',
         activeStopLoss: '0.0000',
@@ -1233,10 +1289,10 @@ export class ZebuLiveExecutionEngine {
         status: 'OPEN',
         strategyState: 'OVERNIGHT_HOLD',
         mode: 'LIVE',
-        slActive: false, // Stop-loss disabled: mandatory exit at 09:16 IST next day
+        slActive: false, // Stop-loss disabled: mandatory exit at scheduled exitTimeIst next day
         dayOpenPrice: open0915.toFixed(4),
         indexSpotPrice: close1519.toFixed(4),
-        nextScheduledAction: 'Hold overnight · No SL · Mandatory exit at 09:16 IST next day',
+        nextScheduledAction: `Hold overnight · No SL · Mandatory exit at ${exitTimeIst} IST next day`,
       },
     });
 
@@ -1369,7 +1425,7 @@ export class ZebuLiveExecutionEngine {
             slActive: false,
             strategyState: 'OVERNIGHT_HOLD',
             currentLtp: liveLtp.toFixed(4),
-            nextScheduledAction: 'No SL · Mandatory exit at 09:16 IST',
+            nextScheduledAction: `No SL · Mandatory exit at ${r.exitTimeIst || '09:16'} IST`,
           },
         });
         this.cachePosition(cached);
@@ -1392,9 +1448,24 @@ export class ZebuLiveExecutionEngine {
 
   /**
    * LIVE 09:16 IST MANDATORY MARKET EXIT (No Stop-Loss):
-   * Executes the 4-Step Safe Exit Sequence independently for every remaining OPEN live position.
+   * Exits ONLY 09:16 IST positions (leaves 09:20 SENSEX legs untouched until 09:20 IST).
    */
   public async executeMandatoryExit0916(tradingDate: string): Promise<void> {
+    await this.executeMandatoryExitForTime(tradingDate, '09:16');
+  }
+
+  /**
+   * LIVE 09:20 IST MANDATORY MARKET EXIT (Overnight SENSEX 09:20):
+   * Exits ONLY 09:20 IST positions independently via the same 4-Step Safe Exit Sequence.
+   */
+  public async executeMandatoryExit0920(tradingDate: string): Promise<void> {
+    await this.executeMandatoryExitForTime(tradingDate, '09:20');
+  }
+
+  private async executeMandatoryExitForTime(
+    tradingDate: string,
+    targetExitTimeIst: '09:16' | '09:20'
+  ): Promise<void> {
     if (!this.rest.isAuthenticated()) {
       await zebuSessionService.syncFromSharedTts().catch(() => false);
     }
@@ -1403,7 +1474,12 @@ export class ZebuLiveExecutionEngine {
     await this.hydrateCacheFromDb();
 
     const openRows = await prisma.position.findMany({
-      where: { status: 'OPEN', mode: 'LIVE', entryDate: { lt: tradingDate } },
+      where: {
+        status: 'OPEN',
+        mode: 'LIVE',
+        entryDate: { lt: tradingDate },
+        exitTimeIst: targetExitTimeIst,
+      },
     });
 
     for (const r of openRows) {
@@ -1436,6 +1512,7 @@ export class ZebuLiveExecutionEngine {
           strike: r.strike,
           expiryDate: r.expiryDate,
           entryDate: r.entryDate,
+          exitTimeIst: r.exitTimeIst,
           entryPremium: entryPrem,
           originalStopLoss: new Decimal(0),
           activeStopLoss: new Decimal(0),
@@ -1457,10 +1534,13 @@ export class ZebuLiveExecutionEngine {
             data: {
               level: 'ERROR',
               category: 'EXIT',
-              action: 'MANDATORY_EXIT_0916_ERROR',
+              action:
+                targetExitTimeIst === '09:20'
+                  ? 'MANDATORY_EXIT_0920_ERROR'
+                  : 'MANDATORY_EXIT_0916_ERROR',
               entityType: 'Position',
               entityId: r.id,
-              message: `09:16 exit error for ${r.contractSymbol}: ${(err as Error).message}`,
+              message: `${targetExitTimeIst} exit error for ${r.contractSymbol}: ${(err as Error).message}`,
             },
           })
           .catch(() => {});
@@ -1487,6 +1567,7 @@ export class ZebuLiveExecutionEngine {
         expiry: r.expiryDate,
         entryDate: r.entryDate,
         entryTimeIst: r.entryTimeIst,
+        exitTimeIst: r.exitTimeIst,
         entryPremium: Number(r.entryPremium),
         quantity: r.openQuantity,
         lots: r.lots,

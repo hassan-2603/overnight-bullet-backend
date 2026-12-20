@@ -123,11 +123,13 @@ model TradingConfig {
   startingCapital         Decimal     @db.Decimal(18, 4)
   niftyAllocationPct      Decimal     @db.Decimal(18, 4) @default(20.0000)
   sensexAllocationPct     Decimal     @db.Decimal(18, 4) @default(20.0000)
+  sensex0920AllocationPct Decimal     @db.Decimal(18, 4) @default(0.0000)
   sizingMode              SizingMode  @default(COMPOUNDING)
   tradingMode             TradingMode @default(PAPER)
   liveTradingConfirmed    Boolean     @default(false)
   niftyEnabled            Boolean     @default(true)
   sensexEnabled           Boolean     @default(true)
+  sensex0920Enabled       Boolean     @default(true)
   entryLimitBufferPct     Decimal     @db.Decimal(18, 4) @default(2.0000)
   evaluationTimeIst       String      @default("15:20")
   referenceOpenTimeIst    String      @default("09:15")
@@ -201,6 +203,7 @@ model Position {
   expiryDate          String
   entryDate           String
   entryTimeIst        String         @default("15:20")
+  exitTimeIst         String         @default("09:16")
   entryPremium        Decimal        @db.Decimal(18, 4)
   originalStopLoss    Decimal        @db.Decimal(18, 4)
   activeStopLoss      Decimal        @db.Decimal(18, 4)

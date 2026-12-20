@@ -31,11 +31,13 @@ export interface StrategySettingsDTO {
   startingCapital: number;
   niftyAllocationPct: number;
   sensexAllocationPct: number;
+  sensex0920AllocationPct?: number;
   sizingMode: SizingMode;
   tradingMode: TradingMode;
   liveTradingConfirmed: boolean;
   niftyEnabled: boolean;
   sensexEnabled: boolean;
+  sensex0920Enabled?: boolean;
   evaluationTimeIst: string;
   referenceOpenTimeIst: string;
   referenceCloseTimeIst: string;
@@ -62,6 +64,7 @@ export interface AllocationPreview {
   sizingMode: SizingMode;
   niftyAllocationAmount: number;
   sensexAllocationAmount: number;
+  sensex0920AllocationAmount?: number;
   combinedAllocationAmount: number;
   combinedAllocationPct: number;
   unusedCapitalAmount: number;
@@ -78,6 +81,17 @@ export interface AllocationPreview {
     skipReason: string | null;
   };
   sensex: {
+    enabled: boolean;
+    allocationAmount: number;
+    lotSize: number;
+    samplePremium: number;
+    costPerLot: number;
+    affordableLots: number;
+    totalQuantity: number;
+    estimatedInvested: number;
+    skipReason: string | null;
+  };
+  sensex0920?: {
     enabled: boolean;
     allocationAmount: number;
     lotSize: number;
@@ -200,6 +214,7 @@ export interface LivePositionDTO {
   expiry: string;
   entryDate: string;
   entryTimeIst: string;
+  exitTimeIst?: string;
   entryPremium: number;
   quantity: number;
   lots: number;

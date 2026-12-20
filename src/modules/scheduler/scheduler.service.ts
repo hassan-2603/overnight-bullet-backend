@@ -88,7 +88,29 @@ export class SchedulerService {
       { timezone: IST_TIMEZONE }
     );
 
-    // 15:20 IST Mon-Fri: Daily Signal Evaluation & Independent NIFTY + SENSEX Entry
+    // 09:20 IST Mon-Fri: Mandatory market exit for Overnight SENSEX 09:20 positions
+    const t0920 = cron.schedule(
+      '20 9 * * 1-5',
+      async () => {
+        const ist = getIstParts();
+        if (!isTradingDay(ist.dateStr)) return;
+        const mode = store.getState().settings.tradingMode;
+
+        if (mode === 'LIVE') {
+          await zebuLiveEngine.executeMandatoryExit0920(ist.dateStr);
+          store.addSchedulerRecord({
+            jobName: 'MANDATORY_EXIT_0920',
+            index: 'SENSEX',
+            scheduledFor: new Date().toISOString(),
+            status: 'SUCCESS',
+            message: `LIVE mandatory 09:20 IST 4-step Safe Exit completed for SENSEX 09:20 (${ist.dateStr})`,
+          });
+        }
+      },
+      { timezone: IST_TIMEZONE }
+    );
+
+    // 15:20 IST Mon-Fri: Daily Signal Evaluation & Independent NIFTY + SENSEX (09:16) + SENSEX (09:20) Entry
     const t1520 = cron.schedule(
       '20 15 * * 1-5',
       async () => {
@@ -97,29 +119,39 @@ export class SchedulerService {
         const mode = store.getState().settings.tradingMode;
 
         if (mode === 'LIVE') {
-          // Run NIFTY and SENSEX independently so one index can never block the other
-          await Promise.all(
-            (['NIFTY', 'SENSEX'] as IndexSymbol[]).map(async (index) => {
-              try {
-                const res = await zebuLiveEngine.executeLiveEntryForIndex(index, ist.dateStr);
-                store.addSchedulerRecord({
-                  jobName: 'DAILY_SIGNAL_1520',
-                  index,
-                  scheduledFor: new Date().toISOString(),
-                  status: res.executed ? 'SUCCESS' : 'SKIPPED',
-                  message: res.reason,
-                });
-              } catch (err) {
-                store.addSchedulerRecord({
-                  jobName: 'DAILY_SIGNAL_1520',
-                  index,
-                  scheduledFor: new Date().toISOString(),
-                  status: 'FAILED',
-                  message: (err as Error).message,
-                });
-              }
-            })
-          );
+          // Run NIFTY (09:16) and SENSEX (09:16 -> 09:20) independently without TradingSession upsert races
+          const runLeg = async (
+            index: IndexSymbol,
+            exitTimeIst: '09:16' | '09:20',
+            jobName: string
+          ) => {
+            try {
+              const res = await zebuLiveEngine.executeLiveEntryForIndex(index, ist.dateStr, exitTimeIst);
+              store.addSchedulerRecord({
+                jobName,
+                index,
+                scheduledFor: new Date().toISOString(),
+                status: res.executed ? 'SUCCESS' : 'SKIPPED',
+                message: res.reason,
+              });
+            } catch (err) {
+              store.addSchedulerRecord({
+                jobName,
+                index,
+                scheduledFor: new Date().toISOString(),
+                status: 'FAILED',
+                message: (err as Error).message,
+              });
+            }
+          };
+
+          await Promise.all([
+            runLeg('NIFTY', '09:16', 'DAILY_SIGNAL_1520'),
+            (async () => {
+              await runLeg('SENSEX', '09:16', 'DAILY_SIGNAL_1520');
+              await runLeg('SENSEX', '09:20', 'DAILY_SIGNAL_1520_SENSEX_0920');
+            })(),
+          ]);
           return;
         }
 
@@ -155,7 +187,7 @@ export class SchedulerService {
       { timezone: IST_TIMEZONE }
     );
 
-    this.tasks.push(t0915, t0916, t1520);
+    this.tasks.push(t0915, t0916, t0920, t1520);
   }
 
   public stop(): void {
@@ -174,6 +206,7 @@ export class SchedulerService {
       jobs: [
         { name: 'MORNING_PREP_0915', cron: '15 9 * * 1-5', timeIst: '09:15 IST' },
         { name: 'MANDATORY_EXIT_0916', cron: '16 9 * * 1-5', timeIst: '09:16 IST' },
+        { name: 'MANDATORY_EXIT_0920', cron: '20 9 * * 1-5', timeIst: '09:20 IST' },
         { name: 'DAILY_SIGNAL_1520', cron: '20 15 * * 1-5', timeIst: '15:20 IST' },
       ],
       recentExecutions: store.getState().schedulerRecords.slice(0, 20),

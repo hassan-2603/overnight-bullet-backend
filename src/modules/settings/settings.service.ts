@@ -20,17 +20,23 @@ export const updateSettingsSchema = z
     startingCapital: z.number().min(10_000).max(1_000_000_000).optional(),
     niftyAllocationPct: z.number().min(0).max(100),
     sensexAllocationPct: z.number().min(0).max(100),
+    sensex0920AllocationPct: z.number().min(0).max(100).optional(),
     sizingMode: z.enum(['COMPOUNDING', 'FIXED_PREMIUM']),
     tradingMode: z.enum(['PAPER', 'LIVE']).optional(),
     liveTradingConfirmed: z.boolean().optional(),
     niftyEnabled: z.boolean().optional(),
     sensexEnabled: z.boolean().optional(),
+    sensex0920Enabled: z.boolean().optional(),
     brokeragePerLotPerOrder: z.number().min(0).max(500).optional(),
   })
-  .refine((data) => data.niftyAllocationPct + data.sensexAllocationPct <= 100, {
-    message: 'Combined NIFTY + SENSEX allocation cannot exceed 100%',
-    path: ['sensexAllocationPct'],
-  });
+  .refine(
+    (data) =>
+      data.niftyAllocationPct + data.sensexAllocationPct + (data.sensex0920AllocationPct ?? 0) <= 100,
+    {
+      message: 'Combined NIFTY + SENSEX + SENSEX 09:20 allocation cannot exceed 100%',
+      path: ['sensex0920AllocationPct'],
+    }
+  );
 
 export type UpdateSettingsInput = z.infer<typeof updateSettingsSchema>;
 
@@ -48,14 +54,17 @@ export class SettingsService {
     startingCapital?: number;
     niftyAllocationPct: number;
     sensexAllocationPct: number;
+    sensex0920AllocationPct?: number;
     sizingMode: SizingMode;
     niftyEnabled?: boolean;
     sensexEnabled?: boolean;
+    sensex0920Enabled?: boolean;
   }): AllocationPreview {
     const state = store.getState();
     const currentSettings = state.settings;
     const niftyEnabled = input.niftyEnabled ?? currentSettings.niftyEnabled;
     const sensexEnabled = input.sensexEnabled ?? currentSettings.sensexEnabled;
+    const sensex0920Enabled = input.sensex0920Enabled ?? (currentSettings.sensex0920Enabled ?? true);
     const startingCapital = input.startingCapital ?? input.totalCapital;
     const basisCapital =
       input.sizingMode === 'COMPOUNDING' ? input.totalCapital : startingCapital;
@@ -69,6 +78,9 @@ export class SettingsService {
 
     const niftyAllocPct = niftyEnabled ? input.niftyAllocationPct : 0;
     const sensexAllocPct = sensexEnabled ? input.sensexAllocationPct : 0;
+    const sensex0920AllocPct = sensex0920Enabled
+      ? (input.sensex0920AllocationPct ?? currentSettings.sensex0920AllocationPct ?? 0)
+      : 0;
 
     const niftySizing = calculatePositionSizing({
       currentCapital: input.totalCapital,
@@ -88,10 +100,25 @@ export class SettingsService {
       lotSize: state.lotSizes.SENSEX,
     });
 
+    const sensex0920Sizing = calculatePositionSizing({
+      currentCapital: input.totalCapital,
+      startingCapital,
+      allocationPct: sensex0920AllocPct,
+      sizingMode: input.sizingMode,
+      optionPremium: sensexSamplePrem,
+      lotSize: state.lotSizes.SENSEX,
+    });
+
     const combinedAllocationAmount = Number(
-      (niftySizing.allocationAmount + sensexSizing.allocationAmount).toFixed(2)
+      (
+        niftySizing.allocationAmount +
+        sensexSizing.allocationAmount +
+        sensex0920Sizing.allocationAmount
+      ).toFixed(2)
     );
-    const combinedAllocationPct = Number((niftyAllocPct + sensexAllocPct).toFixed(2));
+    const combinedAllocationPct = Number(
+      (niftyAllocPct + sensexAllocPct + sensex0920AllocPct).toFixed(2)
+    );
     const unusedCapitalAmount = Number(
       Math.max(0, input.totalCapital - combinedAllocationAmount).toFixed(2)
     );
@@ -103,6 +130,7 @@ export class SettingsService {
       sizingMode: input.sizingMode,
       niftyAllocationAmount: niftySizing.allocationAmount,
       sensexAllocationAmount: sensexSizing.allocationAmount,
+      sensex0920AllocationAmount: sensex0920Sizing.allocationAmount,
       combinedAllocationAmount,
       combinedAllocationPct,
       unusedCapitalAmount,
@@ -128,6 +156,21 @@ export class SettingsService {
         totalQuantity: sensexSizing.totalQuantity,
         estimatedInvested: sensexSizing.amountInvested,
         skipReason: sensexEnabled ? sensexSizing.skipReason : 'SENSEX disabled',
+      },
+      sensex0920: {
+        enabled: sensex0920Enabled,
+        allocationAmount: sensex0920Sizing.allocationAmount,
+        lotSize: state.lotSizes.SENSEX,
+        samplePremium: sensexSamplePrem,
+        costPerLot: sensex0920Sizing.costPerLot,
+        affordableLots: sensex0920Sizing.affordableLots,
+        totalQuantity: sensex0920Sizing.totalQuantity,
+        estimatedInvested: sensex0920Sizing.amountInvested,
+        skipReason: !sensex0920Enabled
+          ? 'SENSEX 09:20 disabled'
+          : sensex0920AllocPct <= 0
+          ? 'Set % > 0 to enable SENSEX 09:20'
+          : sensex0920Sizing.skipReason,
       },
     };
   }
@@ -208,9 +251,12 @@ export class SettingsService {
       startingCapital: parsed.startingCapital ?? current.startingCapital,
       niftyAllocationPct: parsed.niftyAllocationPct,
       sensexAllocationPct: parsed.sensexAllocationPct,
+      sensex0920AllocationPct:
+        parsed.sensex0920AllocationPct ?? current.sensex0920AllocationPct ?? 0,
       sizingMode: parsed.sizingMode,
       niftyEnabled: parsed.niftyEnabled ?? current.niftyEnabled,
       sensexEnabled: parsed.sensexEnabled ?? current.sensexEnabled,
+      sensex0920Enabled: parsed.sensex0920Enabled ?? (current.sensex0920Enabled ?? true),
     });
 
     const nextVersion = current.version + 1;
@@ -223,11 +269,14 @@ export class SettingsService {
       startingCapital: parsed.startingCapital ?? parsed.totalCapital,
       niftyAllocationPct: parsed.niftyAllocationPct,
       sensexAllocationPct: parsed.sensexAllocationPct,
+      sensex0920AllocationPct:
+        parsed.sensex0920AllocationPct ?? current.sensex0920AllocationPct ?? 0,
       sizingMode: parsed.sizingMode,
       tradingMode: requestedMode,
       liveTradingConfirmed: requestedMode === 'LIVE' ? Boolean(parsed.liveTradingConfirmed) : false,
       niftyEnabled: parsed.niftyEnabled ?? current.niftyEnabled,
       sensexEnabled: parsed.sensexEnabled ?? current.sensexEnabled,
+      sensex0920Enabled: parsed.sensex0920Enabled ?? (current.sensex0920Enabled ?? true),
       brokeragePerLotPerOrder:
         parsed.brokeragePerLotPerOrder ?? current.brokeragePerLotPerOrder,
       savedAt,
@@ -252,11 +301,13 @@ export class SettingsService {
           startingCapital: new Decimal(updated.startingCapital).toFixed(4),
           niftyAllocationPct: new Decimal(updated.niftyAllocationPct).toFixed(4),
           sensexAllocationPct: new Decimal(updated.sensexAllocationPct).toFixed(4),
+          sensex0920AllocationPct: new Decimal(updated.sensex0920AllocationPct ?? 0).toFixed(4),
           sizingMode: updated.sizingMode,
           tradingMode: updated.tradingMode,
           liveTradingConfirmed: updated.liveTradingConfirmed,
           niftyEnabled: updated.niftyEnabled,
           sensexEnabled: updated.sensexEnabled,
+          sensex0920Enabled: updated.sensex0920Enabled ?? true,
           brokeragePerLotPerOrder: new Decimal(updated.brokeragePerLotPerOrder).toFixed(4),
         },
       })

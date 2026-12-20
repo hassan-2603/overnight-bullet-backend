@@ -110,9 +110,11 @@ export function createApp() {
       startingCapital: settings.startingCapital,
       niftyAllocationPct: settings.niftyAllocationPct,
       sensexAllocationPct: settings.sensexAllocationPct,
+      sensex0920AllocationPct: settings.sensex0920AllocationPct ?? 0,
       sizingMode: settings.sizingMode,
       niftyEnabled: settings.niftyEnabled,
       sensexEnabled: settings.sensexEnabled,
+      sensex0920Enabled: settings.sensex0920Enabled ?? true,
     });
     const liveEligibility = settingsService.validateLiveTradingEligibility(
       settings.liveTradingConfirmed
@@ -134,9 +136,14 @@ export function createApp() {
           req.body.startingCapital != null ? Number(req.body.startingCapital) : undefined,
         niftyAllocationPct: Number(req.body.niftyAllocationPct),
         sensexAllocationPct: Number(req.body.sensexAllocationPct),
+        sensex0920AllocationPct:
+          req.body.sensex0920AllocationPct != null
+            ? Number(req.body.sensex0920AllocationPct)
+            : 0,
         sizingMode: req.body.sizingMode as SizingMode,
         niftyEnabled: req.body.niftyEnabled,
         sensexEnabled: req.body.sensexEnabled,
+        sensex0920Enabled: req.body.sensex0920Enabled,
       });
       res.json({ preview });
     } catch (err) {
