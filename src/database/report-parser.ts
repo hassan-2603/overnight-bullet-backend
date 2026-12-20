@@ -1,5 +1,6 @@
 import fs from 'fs';
 import vm from 'vm';
+import zlib from 'zlib';
 import { IndexCandlePoint, IndexSymbol, OptionType } from '../shared/types';
 import { istDateTimeToUtc, minuteIndexToIst } from '../common/time';
 
@@ -14,11 +15,15 @@ export interface RawOvernightTrade {
   s: number;       // 15:19 index close / spot
   no: number;      // next day open
   nx: number;      // next day exit index
+  strategyTag?: 'OVERNIGHT_BULLET' | 'OVERNIGHT_SENSEX_0920';
+  lotSizeOverride?: number;
+  slPctOverride?: number;
+  eh?: string;
   v: Array<{
     in: number;    // entry option premium
     out: number;   // exit option premium
     why: string;   // "time" | "SL"
-    xh: string;    // exit time "09:15" | "09:16"
+    xh: string;    // exit time "09:15" | "09:16" | "09:20"
     pnl: number;   // 1-lot net pnl from report
   }>;
 }
@@ -82,6 +87,107 @@ export function parseStrategyReportHtml(htmlPath: string): ParsedOvernightReport
     throw new Error('Overnight Bullet (RAW.on / RAW.onIdx) section not found in Strategy_Report.html');
   }
 
+  const trades: RawOvernightTrade[] = [...raw.on.trades];
+  const indexCandles: Record<string, RawIndexDayCandles> = { ...raw.onIdx };
+
+  // Also parse ONLY Overnight SENSEX 09:20 (ST.ON1) from Unique System (window.__UQB) if present.
+  // Never import SX (SENSEX intraday), NF (NIFTY intraday), or ON2 (duplicate 09:16).
+  const uqbMatch = html.match(/window\.__UQB\s*=\s*"([^"]+)"/);
+  if (uqbMatch && uqbMatch[1]) {
+    try {
+      const decompressed = zlib.gunzipSync(Buffer.from(uqbMatch[1], 'base64')).toString('utf8');
+      const uq = JSON.parse(decompressed) as {
+        P?: { ON1?: { at?: string; out?: string; sl?: number } };
+        ST?: {
+          ON1?: Array<{
+            s: string;
+            ix: IndexSymbol;
+            d: string;
+            x: string;
+            t: OptionType;
+            K: number;
+            E: string;
+            in: number;
+            out: number;
+            why: string;
+            eh?: string;
+            xh?: string;
+            lot?: number;
+            pnl?: number;
+            o0?: number;
+            spot?: number;
+          }>;
+        };
+        idx?: {
+          SENSEX?: Record<string, Array<[number, number, number, number] | null>>;
+        };
+      };
+
+      // Decode SENSEX 1-minute candles from Unique System for ON1 trade charts
+      if (uq.idx?.SENSEX) {
+        for (const [dateStr, encodedBars] of Object.entries(uq.idx.SENSEX)) {
+          const key = `SENSEX|${dateStr}`;
+          if (indexCandles[key]) continue;
+          let p = 0;
+          const o: (number | null)[] = [];
+          const h: (number | null)[] = [];
+          const l: (number | null)[] = [];
+          const c: (number | null)[] = [];
+          for (const z of encodedBars) {
+            if (!z) {
+              o.push(null);
+              h.push(null);
+              l.push(null);
+              c.push(null);
+              continue;
+            }
+            const op = p + z[0];
+            const cl = op + z[3];
+            p = cl;
+            o.push(op / 100);
+            h.push((Math.max(op, cl) + z[1]) / 100);
+            l.push((Math.min(op, cl) - z[2]) / 100);
+            c.push(cl / 100);
+          }
+          indexCandles[key] = { src: 'unique-system-report', o, h, l, c };
+        }
+      }
+
+      const on1SlPct = uq.P?.ON1?.sl != null ? uq.P.ON1.sl * 100 : 20;
+      const on1List = uq.ST?.ON1 || [];
+      for (const row of on1List) {
+        if (row.s !== 'ON1' || row.ix !== 'SENSEX') continue;
+        trades.push({
+          ix: 'SENSEX',
+          d: row.d,
+          nd: row.x,
+          t: row.t,
+          K: row.K,
+          E: row.E,
+          o0: row.o0 ?? 0,
+          s: row.spot ?? 0,
+          no: 0,
+          nx: 0,
+          strategyTag: 'OVERNIGHT_SENSEX_0920',
+          lotSizeOverride: row.lot,
+          slPctOverride: on1SlPct,
+          eh: row.eh || '15:20',
+          v: [
+            {
+              in: row.in,
+              out: row.out,
+              why: row.why,
+              xh: row.xh || '09:20',
+              pnl: row.pnl ?? 0,
+            },
+          ],
+        });
+      }
+    } catch {
+      // Ignore malformed __UQB block without breaking core Overnight Bullet report
+    }
+  }
+
   return {
     generatedAt: raw.on.generated,
     params: raw.on.P,
@@ -97,8 +203,8 @@ export function parseStrategyReportHtml(htmlPath: string): ParsedOvernightReport
       NIFTY: raw.on.ix.NIFTY.skipped || [],
       SENSEX: raw.on.ix.SENSEX.skipped || [],
     },
-    trades: raw.on.trades,
-    indexCandles: raw.onIdx,
+    trades,
+    indexCandles,
   };
 }
 

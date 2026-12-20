@@ -508,8 +508,15 @@ class OvernightBulletStore {
 
       for (const t of dayTrades) {
         const leg = t.v[0];
-        const lotSize = this.state.lotSizes[t.ix];
-        const allocPct = t.ix === 'NIFTY' ? niftyPct : sensexPct;
+        const isSensex0920 = t.strategyTag === 'OVERNIGHT_SENSEX_0920';
+        const lotSize = t.lotSizeOverride ?? this.state.lotSizes[t.ix];
+        const allocPct = isSensex0920
+          ? s.sensex0920AllocationPct && s.sensex0920AllocationPct > 0
+            ? s.sensex0920AllocationPct
+            : sensexPct
+          : t.ix === 'NIFTY'
+          ? niftyPct
+          : sensexPct;
 
         const sizing = calculatePositionSizing({
           currentCapital: baseEquity,
@@ -520,7 +527,7 @@ class OvernightBulletStore {
           lotSize,
         });
 
-        const slPremium = calculateStopLossPremium(leg.in, s.stopLossPct);
+        const slPremium = calculateStopLossPremium(leg.in, t.slPctOverride ?? s.stopLossPct);
         const exitReason = classifyHistoricalExitReason({
           why: leg.why,
           entryPremium: leg.in,
@@ -565,17 +572,17 @@ class OvernightBulletStore {
         const extremes = computeHoldingIndexExtremes(entryDayCandles, exitDayCandles, leg.xh);
 
         dayRows.push({
-          id: `${t.ix}-${t.d}-${t.K}${t.t}`,
+          id: isSensex0920 ? `SENSEX-0920-${t.d}-${t.K}${t.t}` : `${t.ix}-${t.d}-${t.K}${t.t}`,
           tradingDate: t.d,
           exitDate: t.nd,
           index: t.ix,
           expiry: t.E,
-          entryTimeIst: this.rawReport?.params.at || '15:20',
+          entryTimeIst: t.eh || this.rawReport?.params.at || '15:20',
           exitTimeIst: leg.xh,
           signalTimeIst: '15:19',
           indexSpotPrice: t.s,
           dayOpenPrice: t.o0,
-          optionContract: `${t.ix} ${t.K} ${t.t}`,
+          optionContract: isSensex0920 ? `SENSEX ${t.K} ${t.t} (09:20)` : `${t.ix} ${t.K} ${t.t}`,
           optionType: t.t,
           strike: t.K,
           buyingPremium: leg.in,
