@@ -29,14 +29,10 @@ export const updateSettingsSchema = z
     sensex0920Enabled: z.boolean().optional(),
     brokeragePerLotPerOrder: z.number().min(0).max(500).optional(),
   })
-  .refine(
-    (data) =>
-      data.niftyAllocationPct + data.sensexAllocationPct + (data.sensex0920AllocationPct ?? 0) <= 100,
-    {
-      message: 'Combined NIFTY + SENSEX + SENSEX 09:20 allocation cannot exceed 100%',
-      path: ['sensex0920AllocationPct'],
-    }
-  );
+  .refine((data) => data.niftyAllocationPct + data.sensexAllocationPct <= 100, {
+    message: 'Combined NIFTY + SENSEX allocation on main account cannot exceed 100%',
+    path: ['sensexAllocationPct'],
+  });
 
 export type UpdateSettingsInput = z.infer<typeof updateSettingsSchema>;
 
@@ -55,6 +51,7 @@ export class SettingsService {
     niftyAllocationPct: number;
     sensexAllocationPct: number;
     sensex0920AllocationPct?: number;
+    sensex0920Capital?: number;
     sizingMode: SizingMode;
     niftyEnabled?: boolean;
     sensexEnabled?: boolean;
@@ -81,6 +78,7 @@ export class SettingsService {
     const sensex0920AllocPct = sensex0920Enabled
       ? (input.sensex0920AllocationPct ?? currentSettings.sensex0920AllocationPct ?? 0)
       : 0;
+    const s0920Cap = Math.max(0, input.sensex0920Capital ?? 0);
 
     const niftySizing = calculatePositionSizing({
       currentCapital: input.totalCapital,
@@ -100,25 +98,21 @@ export class SettingsService {
       lotSize: state.lotSizes.SENSEX,
     });
 
+    // Overnight SENSEX 09:20 strictly sizes from its own dedicated Zebu account margin
     const sensex0920Sizing = calculatePositionSizing({
-      currentCapital: input.totalCapital,
-      startingCapital,
+      currentCapital: s0920Cap,
+      startingCapital: s0920Cap,
       allocationPct: sensex0920AllocPct,
-      sizingMode: input.sizingMode,
+      sizingMode: 'COMPOUNDING',
       optionPremium: sensexSamplePrem,
       lotSize: state.lotSizes.SENSEX,
     });
 
+    // Main account combined & unused reserve (strictly NIFTY + SENSEX on main account)
     const combinedAllocationAmount = Number(
-      (
-        niftySizing.allocationAmount +
-        sensexSizing.allocationAmount +
-        sensex0920Sizing.allocationAmount
-      ).toFixed(2)
+      (niftySizing.allocationAmount + sensexSizing.allocationAmount).toFixed(2)
     );
-    const combinedAllocationPct = Number(
-      (niftyAllocPct + sensexAllocPct + sensex0920AllocPct).toFixed(2)
-    );
+    const combinedAllocationPct = Number((niftyAllocPct + sensexAllocPct).toFixed(2));
     const unusedCapitalAmount = Number(
       Math.max(0, input.totalCapital - combinedAllocationAmount).toFixed(2)
     );
@@ -170,6 +164,8 @@ export class SettingsService {
           ? 'SENSEX 09:20 disabled'
           : sensex0920AllocPct <= 0
           ? 'Set % > 0 to enable SENSEX 09:20'
+          : s0920Cap <= 0
+          ? 'Dedicated account margin is ₹0 (loads at 08:45 AM IST)'
           : sensex0920Sizing.skipReason,
       },
     };

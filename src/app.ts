@@ -104,14 +104,16 @@ export function createApp() {
   });
 
   // Settings
-  app.get('/api/settings', (_req, res) => {
+  app.get('/api/settings', async (_req, res) => {
     const settings = settingsService.getCurrentSettings();
+    const s0920State = await overnightSensex0920AuthService.getState().catch(() => null);
     const preview = settingsService.computePreview({
       totalCapital: settings.totalCapital,
       startingCapital: settings.startingCapital,
       niftyAllocationPct: settings.niftyAllocationPct,
       sensexAllocationPct: settings.sensexAllocationPct,
       sensex0920AllocationPct: settings.sensex0920AllocationPct ?? 0,
+      sensex0920Capital: s0920State?.available_margin ?? 0,
       sizingMode: settings.sizingMode,
       niftyEnabled: settings.niftyEnabled,
       sensexEnabled: settings.sensexEnabled,
@@ -129,8 +131,9 @@ export function createApp() {
     });
   });
 
-  app.post('/api/settings/preview', (req, res, next) => {
+  app.post('/api/settings/preview', async (req, res, next) => {
     try {
+      const s0920State = await overnightSensex0920AuthService.getState().catch(() => null);
       const preview = settingsService.computePreview({
         totalCapital: Number(req.body.totalCapital),
         startingCapital:
@@ -141,6 +144,7 @@ export function createApp() {
           req.body.sensex0920AllocationPct != null
             ? Number(req.body.sensex0920AllocationPct)
             : 0,
+        sensex0920Capital: s0920State?.available_margin ?? 0,
         sizingMode: req.body.sizingMode as SizingMode,
         niftyEnabled: req.body.niftyEnabled,
         sensexEnabled: req.body.sensexEnabled,
