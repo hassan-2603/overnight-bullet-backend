@@ -22,6 +22,7 @@ export interface ZebuQuickAuthInput {
   totpOrSecret: string;
   vendorCode: string;
   apiSecret: string;
+  imei?: string;
 }
 
 export interface ZebuMarginLimits {
@@ -324,7 +325,7 @@ export class ZebuMyntClient {
         factor2,
         vc,
         appkey,
-        imei: 'abc1234',
+        imei: (input.imei || 'abc1234').trim() || 'abc1234',
         source: 'API',
       },
       false

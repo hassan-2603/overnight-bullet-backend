@@ -17,6 +17,10 @@ import {
 } from '../strategy/strategy-rules';
 import { realtimeCandleService } from '../market-data/realtime-candle.service';
 import { zebuSessionService } from '../broker/zebu-session.service';
+import {
+  StrategyZebuAuthService,
+  overnightSensex0920AuthService,
+} from '../broker/strategy-zebu-auth.service';
 import { store } from '../../database/store';
 import { getIstParts } from '../../common/time';
 
@@ -125,13 +129,18 @@ export function computeMarketableSellLimitPrice(
  */
 export class ZebuLiveExecutionEngine {
   private readonly rest: ZebuMyntClient;
+  private readonly sensex0920Auth: StrategyZebuAuthService;
   private readonly positionsByToken = new Map<string, CachedOpenPosition[]>();
   private isExitInProgress = false;
   private delayedFillPollTimer: NodeJS.Timeout | null = null;
   private onBroadcast?: (event: string, payload: unknown) => void;
 
-  constructor(rest: ZebuMyntClient = zebuMyntClient) {
+  constructor(
+    rest: ZebuMyntClient = zebuMyntClient,
+    sensex0920Auth: StrategyZebuAuthService = overnightSensex0920AuthService
+  ) {
     this.rest = rest;
+    this.sensex0920Auth = sensex0920Auth;
   }
 
   public setBroadcaster(cb: (event: string, payload: unknown) => void): void {
@@ -384,7 +393,8 @@ export class ZebuLiveExecutionEngine {
   public async executeSafeExitSequence(
     pos: CachedOpenPosition,
     reason: ExitReason,
-    liveLtp: Decimal
+    liveLtp: Decimal,
+    brokerClient: ZebuMyntClient = this.rest
   ): Promise<{
     closed: boolean;
     zeroSellOrdersSent: boolean;
@@ -422,10 +432,10 @@ export class ZebuLiveExecutionEngine {
         o.trantype === 'S' &&
         ['OPEN', 'TRIGGER_PENDING', 'PENDING'].includes(o.status.toUpperCase());
 
-      const initialOrders = await this.rest.getOrderBook();
+      const initialOrders = await brokerClient.getOrderBook();
       for (const ord of initialOrders.filter(isPendingSell)) {
         try {
-          await this.rest.cancelOrder(ord.norenordno);
+          await brokerClient.cancelOrder(ord.norenordno);
         } catch {
           // Order may have just filled/canceled
         }
@@ -433,7 +443,7 @@ export class ZebuLiveExecutionEngine {
 
       // Verify via OrderBook up to 3 fast checks, 150ms apart, that 0 pending SELL orders remain
       for (let check = 0; check < 3; check++) {
-        const ob = await this.rest.getOrderBook();
+        const ob = await brokerClient.getOrderBook();
         const stillPending = ob.filter(isPendingSell);
         if (stillPending.length === 0) break;
         if (check < 2) {
@@ -442,7 +452,7 @@ export class ZebuLiveExecutionEngine {
       }
 
       // STEP 2: Read live Zebu PositionBook netqty
-      const posBook = await this.rest.getPositionBook();
+      const posBook = await brokerClient.getPositionBook();
       const brokerPos = posBook.find(
         (p) => p.tsym === pos.contractSymbol && p.exch === pos.exchange
       );
@@ -475,20 +485,20 @@ export class ZebuLiveExecutionEngine {
       for (let attempt = 1; attempt <= 3 && remainingQty > 0; attempt++) {
         // Before any retry (attempt >= 2), cancel lingering SELL orders belonging to THIS exit & re-verify fills
         if (attempt > 1) {
-          const retryOrders = await this.rest.getOrderBook();
+          const retryOrders = await brokerClient.getOrderBook();
           for (const ord of retryOrders.filter(
             (o) => isPendingSell(o) && submittedExitOrderIds.has(o.norenordno)
           )) {
             try {
-              await this.rest.cancelOrder(ord.norenordno);
+              await brokerClient.cancelOrder(ord.norenordno);
             } catch {
               // Already filled/canceled
             }
           }
           await new Promise((r) => setTimeout(r, 200));
           const [retryOb, retryPb] = await Promise.all([
-            this.rest.getOrderBook(),
-            this.rest.getPositionBook(),
+            brokerClient.getOrderBook(),
+            brokerClient.getPositionBook(),
           ]);
           const retryBp = retryPb.find(
             (p) => p.tsym === pos.contractSymbol && p.exch === pos.exchange
@@ -505,7 +515,7 @@ export class ZebuLiveExecutionEngine {
           remainingQty = Math.min(Math.max(0, targetSellQty - soldSoFarRetry), retryNet);
           if (remainingQty <= 0) break;
 
-          const refreshedQuote = await this.rest.getQuotes(pos.exchange, pos.token).catch(() => null);
+          const refreshedQuote = await brokerClient.getQuotes(pos.exchange, pos.token).catch(() => null);
           if (refreshedQuote && refreshedQuote.lp.gt(0)) {
             attemptLtp = refreshedQuote.lp;
           }
@@ -523,7 +533,7 @@ export class ZebuLiveExecutionEngine {
 
         for (const slice of slices) {
           try {
-            const res = await this.rest.placeOrder({
+            const res = await brokerClient.placeOrder({
               exch: pos.exchange,
               tsym: pos.contractSymbol,
               qty: slice.quantity,
@@ -579,9 +589,9 @@ export class ZebuLiveExecutionEngine {
 
         // Verify actual fills via OrderBook + TradeBook + PositionBook
         const [obAfter, , pbAfter] = await Promise.all([
-          this.rest.getOrderBook(),
-          this.rest.getTradeBook(),
-          this.rest.getPositionBook(),
+          brokerClient.getOrderBook(),
+          brokerClient.getTradeBook(),
+          brokerClient.getPositionBook(),
         ]);
         const bpAfter = pbAfter.find(
           (p) => p.tsym === pos.contractSymbol && p.exch === pos.exchange
@@ -727,8 +737,21 @@ export class ZebuLiveExecutionEngine {
     });
     if (pendingSlices.length === 0) return;
 
-    const orderBook = await this.rest.getOrderBook();
-    const obById = new Map(orderBook.map((o) => [o.norenordno, o]));
+    const mainSlices = pendingSlices.filter((s) => !s.idempotencyKey.startsWith('LIVE_ENTRY:SENSEX_0920:'));
+    const s0920Slices = pendingSlices.filter((s) => s.idempotencyKey.startsWith('LIVE_ENTRY:SENSEX_0920:'));
+
+    const obById = new Map<string, ZebuOrderBookEntry>();
+    if (mainSlices.length > 0 && this.rest.isAuthenticated()) {
+      const mainOb = await this.rest.getOrderBook().catch(() => []);
+      for (const o of mainOb) obById.set(o.norenordno, o);
+    }
+    if (s0920Slices.length > 0) {
+      const s0920Session = await this.sensex0920Auth.getActiveSession().catch(() => null);
+      if (s0920Session) {
+        const s0920Ob = await this.sensex0920Auth.getDedicatedClient().getOrderBook().catch(() => []);
+        for (const o of s0920Ob) obById.set(o.norenordno, o);
+      }
+    }
 
     for (const slice of pendingSlices) {
       const ob = obById.get(slice.brokerOrderId!);
@@ -817,7 +840,7 @@ export class ZebuLiveExecutionEngine {
     }
 
     const activeLocal = await prisma.position.findMany({
-      where: { status: { in: ['OPEN', 'CLOSING'] } },
+      where: { status: { in: ['OPEN', 'CLOSING'] }, exitTimeIst: '09:16' },
     });
     if (activeLocal.some((p) => p.status === 'CLOSING')) {
       return { skipped: true, closedByBrokerSl: 0, unmatchedScoped: [] };
@@ -1034,7 +1057,19 @@ export class ZebuLiveExecutionEngine {
       };
     }
 
-    if (!this.rest.isAuthenticated()) {
+    // Strict account isolation: Overnight SENSEX 09:20 MUST use its own dedicated Zebu session (NEVER fallback to main!)
+    let execClient: ZebuMyntClient = this.rest;
+    if (isSensex0920) {
+      try {
+        await this.sensex0920Auth.assertLiveEligibility({
+          mainActiveUid: this.rest.getSession()?.uid ?? null,
+          mainStrategiesLive: Boolean(settings.niftyEnabled || settings.sensexEnabled),
+        });
+      } catch (err) {
+        return { executed: false, reason: (err as Error).message };
+      }
+      execClient = this.sensex0920Auth.getDedicatedClient();
+    } else if (!this.rest.isAuthenticated()) {
       return { executed: false, reason: 'Zebu MYNT session is not connected' };
     }
 
@@ -1053,23 +1088,30 @@ export class ZebuLiveExecutionEngine {
       };
     }
 
-    // 1. Verify live available margin (enforces morning ₹0 BOD guard)
-    const limits = await zebuSessionService.verifyLiveAvailableMargin(tradingDate);
-    const effectiveCapital = Decimal.min(d(settings.totalCapital), limits.availableMargin).toNumber();
+    // 1. Verify live available margin from the strategy's own Zebu account
+    const limits = isSensex0920
+      ? await this.sensex0920Auth.verifyLiveAvailableMargin()
+      : await zebuSessionService.verifyLiveAvailableMargin(tradingDate);
+    const effectiveCapital = isSensex0920
+      ? limits.availableMargin.toNumber()
+      : Decimal.min(d(settings.totalCapital), limits.availableMargin).toNumber();
     if (effectiveCapital <= 0) {
       return { executed: false, reason: 'Effective trading capital is ₹0' };
     }
 
-    // 2. Official 09:15 AM IST open (NEVER login-time LTP)
+    // 2. Official 09:15 AM IST open from shared market data feed (NEVER login-time LTP)
     let open0915 = realtimeCandleService.getOfficial0915Open(index, tradingDate);
-    if (!open0915) {
+    if (!open0915 && this.rest.isAuthenticated()) {
       open0915 = await this.rest.fetchOfficial0915Open({ index, tradingDate });
+    }
+    if (!open0915) {
+      open0915 = await execClient.fetchOfficial0915Open({ index, tradingDate });
     }
     if (!open0915) {
       return { executed: false, reason: `Official 09:15 AM IST open unavailable for ${index} on ${tradingDate}` };
     }
 
-    // 3. Official 15:19 candle close (minuteIndex === 364)
+    // 3. Official 15:19 candle close (minuteIndex === 364) from shared market feed
     await realtimeCandleService.backfillTodayFromTpSeries();
     const bars = realtimeCandleService.getTodayCandles(index);
     const bar1519 =
@@ -1085,8 +1127,8 @@ export class ZebuLiveExecutionEngine {
     const strikeStep = index === 'NIFTY' ? settings.niftyStrikeStep : settings.sensexStrikeStep;
     const atmStrike = calculateAtmStrike(index, close1519.toNumber(), strikeStep);
 
-    // 5. Rule 4: Resolve exact live contract & official lotSize / freezeQty from Zebu
-    const contract = await this.rest.resolveOptionContract({
+    // 5. Rule 4: Resolve exact live contract & official lotSize / freezeQty
+    const contract = await execClient.resolveOptionContract({
       index,
       strike: atmStrike,
       optionType,
@@ -1100,7 +1142,7 @@ export class ZebuLiveExecutionEngine {
     }
 
     // 6. Fetch live option LTP via GetQuotes
-    const quote = await this.rest.getQuotes(contract.exchange, contract.token);
+    const quote = await execClient.getQuotes(contract.exchange, contract.token);
     if (quote.lp.lte(0)) {
       return { executed: false, reason: `Invalid live option quote (₹${quote.lp.toFixed(2)}) for ${contract.tsym}` };
     }
@@ -1179,7 +1221,7 @@ export class ZebuLiveExecutionEngine {
 
     const submittedOrderIds: string[] = [];
     for (const slice of slices) {
-      const res = await this.rest.placeOrder({
+      const res = await execClient.placeOrder({
         exch: contract.exchange,
         tsym: contract.tsym,
         qty: slice.quantity,
@@ -1220,7 +1262,7 @@ export class ZebuLiveExecutionEngine {
 
     for (let poll = 0; poll < 4; poll++) {
       await new Promise((r) => setTimeout(r, 350));
-      const ob = await this.rest.getOrderBook();
+      const ob = await execClient.getOrderBook();
       const ownOrders = ob.filter((o) => submittedOrderIds.includes(o.norenordno));
 
       filledQty = 0;
@@ -1297,7 +1339,7 @@ export class ZebuLiveExecutionEngine {
     });
 
     // Link our own OrderSlices to dbPos and sync each slice's exact status
-    const finalOb = await this.rest.getOrderBook();
+    const finalOb = await execClient.getOrderBook();
     const obMap = new Map(finalOb.map((o) => [o.norenordno, o]));
     for (const ordId of submittedOrderIds) {
       const ob = obMap.get(ordId);
@@ -1466,10 +1508,31 @@ export class ZebuLiveExecutionEngine {
     tradingDate: string,
     targetExitTimeIst: '09:16' | '09:20'
   ): Promise<void> {
-    if (!this.rest.isAuthenticated()) {
-      await zebuSessionService.syncFromSharedTts().catch(() => false);
+    let execClient: ZebuMyntClient = this.rest;
+    if (targetExitTimeIst === '09:20') {
+      // Strictly use Overnight SENSEX 09:20's own dedicated Zebu session — NEVER fallback to main account!
+      const s0920Session = await this.sensex0920Auth.getActiveSession().catch(() => null);
+      if (!s0920Session) {
+        await prisma.executionLog
+          .create({
+            data: {
+              level: 'ERROR',
+              category: 'EXIT',
+              action: 'MANDATORY_EXIT_0920_NO_SESSION',
+              message:
+                'Skipped 09:20 exit: dedicated Overnight SENSEX 09:20 Zebu MYNT account is disconnected or expired (06:00 AM IST).',
+            },
+          })
+          .catch(() => {});
+        return;
+      }
+      execClient = this.sensex0920Auth.getDedicatedClient();
+    } else {
+      if (!this.rest.isAuthenticated()) {
+        await zebuSessionService.syncFromSharedTts().catch(() => false);
+      }
+      if (!this.rest.isAuthenticated()) return;
     }
-    if (!this.rest.isAuthenticated()) return;
 
     await this.hydrateCacheFromDb();
 
@@ -1486,7 +1549,7 @@ export class ZebuLiveExecutionEngine {
       try {
         let liveLtp = new Decimal(0);
         for (let attempt = 1; attempt <= 3; attempt++) {
-          const quote = await this.rest.getQuotes(r.exchange, r.token).catch(() => null);
+          const quote = await execClient.getQuotes(r.exchange, r.token).catch(() => null);
           if (quote && quote.lp.gt(0)) {
             liveLtp = quote.lp;
             break;
@@ -1527,7 +1590,7 @@ export class ZebuLiveExecutionEngine {
           lastDbSyncMs: Date.now(),
         };
 
-        await this.executeSafeExitSequence(cached, reason, liveLtp);
+        await this.executeSafeExitSequence(cached, reason, liveLtp, execClient);
       } catch (err) {
         await prisma.executionLog
           .create({

@@ -69,6 +69,7 @@ export class ZebuSessionService {
 
   public async getLatestAccount() {
     return prisma.brokerAccount.findFirst({
+      where: { brokerName: 'ZEBU_MYNT' },
       orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
     });
   }

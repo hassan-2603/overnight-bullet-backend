@@ -16,6 +16,7 @@ import { backtestingService } from './modules/backtesting/backtesting.service';
 import { schedulerService } from './modules/scheduler/scheduler.service';
 import { authService } from './modules/authentication/auth.service';
 import { zebuSessionService } from './modules/broker/zebu-session.service';
+import { overnightSensex0920AuthService } from './modules/broker/strategy-zebu-auth.service';
 import { zebuMyntClient } from './modules/broker/zebu-mynt.client';
 import { zebuLiveEngine } from './modules/execution/zebu-execution.engine';
 import { realtimeCandleService } from './modules/market-data/realtime-candle.service';
@@ -151,11 +152,60 @@ export function createApp() {
     }
   });
 
-  app.put('/api/settings', (req, res, next) => {
+  app.put('/api/settings', async (req, res, next) => {
     try {
+      const body = req.body as Record<string, unknown>;
+      const current = settingsService.getCurrentSettings();
+      const requestedMode = (body.tradingMode as string | undefined) ?? current.tradingMode;
+      const s0920Enabled =
+        body.sensex0920Enabled !== undefined
+          ? Boolean(body.sensex0920Enabled)
+          : current.sensex0920Enabled ?? true;
+      const s0920Pct =
+        body.sensex0920AllocationPct !== undefined
+          ? Number(body.sensex0920AllocationPct)
+          : current.sensex0920AllocationPct ?? 0;
+      const mainLive =
+        Boolean(body.niftyEnabled ?? current.niftyEnabled) ||
+        Boolean(body.sensexEnabled ?? current.sensexEnabled);
+
+      // Mandatory safety guard: require dedicated non-colliding Zebu account before LIVE for Overnight SENSEX 09:20
+      if (requestedMode === 'LIVE' && s0920Enabled && s0920Pct > 0) {
+        await overnightSensex0920AuthService.assertLiveEligibility({
+          mainActiveUid: zebuMyntClient.getSession()?.uid ?? null,
+          mainStrategiesLive: mainLive,
+        });
+      }
+
       const result = settingsService.saveSettings(req.body);
       wsHub.broadcast('settings:updated', result.settings);
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Dedicated isolated Zebu MYNT QuickAuth endpoints ONLY for Overnight SENSEX 09:20
+  app.get('/api/strategies/overnight-sensex-0920/state', async (_req, res) => {
+    const state = await overnightSensex0920AuthService.getState();
+    res.json(state);
+  });
+
+  app.post('/api/strategies/overnight-sensex-0920/account/connect', async (req, res, next) => {
+    try {
+      const state = await overnightSensex0920AuthService.connect(req.body);
+      wsHub.broadcast('strategy:sensex0920:auth', state);
+      res.json(state);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/strategies/overnight-sensex-0920/account/disconnect', async (_req, res, next) => {
+    try {
+      const state = await overnightSensex0920AuthService.disconnect();
+      wsHub.broadcast('strategy:sensex0920:auth', state);
+      res.json(state);
     } catch (err) {
       next(err);
     }
