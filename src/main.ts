@@ -7,6 +7,7 @@ import { schedulerService } from './modules/scheduler/scheduler.service';
 import { executionEngine } from './modules/execution/execution.engine';
 import { norenWstpClient, NorenOrderUpdateEvent, NorenTickEvent } from './modules/broker/noren-wstp.client';
 import { zebuSessionService } from './modules/broker/zebu-session.service';
+import { overnightSensex0920AuthService } from './modules/broker/strategy-zebu-auth.service';
 import { getIstParts, isTradingDay } from './common/time';
 import { realtimeCandleService } from './modules/market-data/realtime-candle.service';
 import { zebuLiveEngine } from './modules/execution/zebu-execution.engine';
@@ -76,6 +77,27 @@ async function bootstrap() {
   let autoLoginPendingForDate: string | null = null;
   let autoLoginRunning = false;
 
+  let lastS0920AutoLoginSlotKey: string | null = null;
+  let s0920AutoLoginPendingForDate: string | null = null;
+  let s0920AutoLoginRunning = false;
+
+  const runS0920AutoLogin = async (tradingDate: string, trigger: string) => {
+    if (s0920AutoLoginRunning) return;
+    s0920AutoLoginRunning = true;
+    try {
+      const res = await overnightSensex0920AuthService.autoLoginFromSavedCredentials(trigger);
+      if (res.success) {
+        s0920AutoLoginPendingForDate = null;
+        const st = await overnightSensex0920AuthService.getState();
+        wsHub.broadcast('strategy:sensex0920:auth', st);
+      } else {
+        s0920AutoLoginPendingForDate = tradingDate;
+      }
+    } finally {
+      s0920AutoLoginRunning = false;
+    }
+  };
+
   const runAutoLogin = async (tradingDate: string, trigger: string) => {
     if (autoLoginRunning) return;
     autoLoginRunning = true;
@@ -118,15 +140,20 @@ async function bootstrap() {
     const slotKey = `${ist.dateStr}:${ist.hhmm}`;
     const minuteOfDay = ist.hours * 60 + ist.minutes;
 
-    // Primary automatic login at 08:45 AM IST sharp
+    // Primary automatic login at 08:45 AM IST sharp (Mon-Fri trading days)
     if (ist.hours === 8 && ist.minutes === 45 && lastAutoLoginSlotKey !== slotKey) {
       lastAutoLoginSlotKey = slotKey;
       autoLoginPendingForDate = ist.dateStr;
       void runAutoLogin(ist.dateStr, 'IST_08:45');
-      return;
     }
 
-    // Automatic 5-minute retry loop on failure from 08:50 to 15:55 IST
+    if (ist.hours === 8 && ist.minutes === 45 && lastS0920AutoLoginSlotKey !== slotKey) {
+      lastS0920AutoLoginSlotKey = slotKey;
+      s0920AutoLoginPendingForDate = ist.dateStr;
+      void runS0920AutoLogin(ist.dateStr, 'IST_08:45');
+    }
+
+    // Automatic 5-minute retry loop on failure from 08:50 to 15:55 IST (Main Account)
     if (
       autoLoginPendingForDate === ist.dateStr &&
       minuteOfDay >= 8 * 60 + 50 &&
@@ -142,6 +169,25 @@ async function bootstrap() {
           return;
         }
         await runAutoLogin(ist.dateStr, `IST_RETRY_${ist.hhmm}`);
+      })();
+    }
+
+    // Automatic 5-minute retry loop on failure from 08:50 to 15:55 IST (Overnight SENSEX 09:20)
+    if (
+      s0920AutoLoginPendingForDate === ist.dateStr &&
+      minuteOfDay >= 8 * 60 + 50 &&
+      minuteOfDay <= 15 * 60 + 55 &&
+      ist.minutes % 5 === 0 &&
+      lastS0920AutoLoginSlotKey !== slotKey
+    ) {
+      lastS0920AutoLoginSlotKey = slotKey;
+      void (async () => {
+        const st = await overnightSensex0920AuthService.getState();
+        if (st.broker_connected) {
+          s0920AutoLoginPendingForDate = null;
+          return;
+        }
+        await runS0920AutoLogin(ist.dateStr, `IST_RETRY_${ist.hhmm}`);
       })();
     }
   }, 1000);

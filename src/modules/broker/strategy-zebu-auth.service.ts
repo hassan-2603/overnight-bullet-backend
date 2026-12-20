@@ -239,6 +239,144 @@ export class StrategyZebuAuthService {
   }
 
   /**
+   * Automatic morning QuickAuth login strictly for Overnight SENSEX 09:20 using its own
+   * Fernet-encrypted credentials in PostgreSQL (`zebu_strategy_overnight_sensex_0920`).
+   * NEVER reads or falls back to the main website's Zebu account.
+   */
+  public async autoLoginFromSavedCredentials(trigger: string): Promise<{
+    success: boolean;
+    message: string;
+    availableMargin: number | null;
+  }> {
+    const rec = await this.getLatestRecord();
+    if (!rec) {
+      return {
+        success: false,
+        message: 'No saved dedicated Zebu account for Overnight SENSEX 09:20.',
+        availableMargin: null,
+      };
+    }
+
+    const now = new Date();
+    // If already connected & unexpired, refresh /Limits
+    const activeSess = await this.getActiveSession(now);
+    if (activeSess) {
+      try {
+        const limits = await this.rest.getLimits();
+        await prisma.brokerAccount.update({
+          where: { id: rec.id },
+          data: {
+            lastMarginCash: limits.cash.toFixed(4),
+            lastMarginAvailable: limits.availableMargin.toFixed(4),
+            lastError: null,
+          },
+        });
+        return {
+          success: true,
+          message: `Overnight SENSEX 09:20 already connected (${trigger})`,
+          availableMargin: limits.availableMargin.toNumber(),
+        };
+      } catch {
+        // Token invalid on Zebu side — proceed to fresh QuickAuth below
+      }
+    }
+
+    try {
+      if (!rec.encryptedTotpSecret) {
+        throw new Error('Encrypted Base32 TOTP secret not saved for Overnight SENSEX 09:20.');
+      }
+      const password = fernetDecrypt(rec.encryptedPassword);
+      const apiSecret = fernetDecrypt(rec.encryptedApiSecret);
+      const totpSecret = fernetDecrypt(rec.encryptedTotpSecret);
+
+      const session = await this.rest.quickAuth({
+        clientId: rec.clientId.trim(),
+        password,
+        vendorCode: rec.vendorCode.trim(),
+        apiSecret,
+        totpOrSecret: totpSecret,
+        imei: 'abc1234',
+      });
+
+      const expiresAt = computeNext0600IstUtc(now);
+      const encryptedSession = fernetEncrypt(
+        JSON.stringify({
+          uid: session.uid,
+          actid: session.actid || session.uid,
+          susertoken: session.susertoken,
+        })
+      );
+
+      let limits: ZebuMarginLimits | null = null;
+      try {
+        limits = await this.rest.getLimits();
+      } catch {
+        limits = null;
+      }
+
+      await prisma.brokerAccount.update({
+        where: { id: rec.id },
+        data: {
+          encryptedSession,
+          isConnected: true,
+          wsConnected: false,
+          lastLoginAt: now,
+          expiresAt,
+          lastMarginCash: limits ? limits.cash.toFixed(4) : rec.lastMarginCash,
+          lastMarginAvailable: limits ? limits.availableMargin.toFixed(4) : rec.lastMarginAvailable,
+          lastError: null,
+        },
+      });
+
+      await prisma.executionLog
+        .create({
+          data: {
+            level: 'INFO',
+            category: 'AUTO_LOGIN',
+            action: `SENSEX_0920_AUTO_LOGIN_SUCCESS_${trigger}`,
+            entityType: 'BrokerAccount',
+            entityId: this.brokerName,
+            message: `Overnight SENSEX 09:20 auto-login succeeded (${trigger}) for ${maskUserId(session.uid)}`,
+            details: {
+              trigger,
+              maskedUserId: maskUserId(session.uid),
+              expiresAtUtc: expiresAt.toISOString(),
+              availableMargin: limits ? limits.availableMargin.toFixed(4) : null,
+            },
+          },
+        })
+        .catch(() => {});
+
+      return {
+        success: true,
+        message: `Overnight SENSEX 09:20 auto-login succeeded (${trigger})`,
+        availableMargin: limits ? limits.availableMargin.toNumber() : null,
+      };
+    } catch (err) {
+      const emsg = (err as Error).message;
+      await prisma.brokerAccount
+        .update({
+          where: { id: rec.id },
+          data: { lastError: `Auto-login (${trigger}): ${emsg}` },
+        })
+        .catch(() => {});
+      await prisma.executionLog
+        .create({
+          data: {
+            level: 'ERROR',
+            category: 'AUTO_LOGIN',
+            action: `SENSEX_0920_AUTO_LOGIN_FAILED_${trigger}`,
+            entityType: 'BrokerAccount',
+            entityId: this.brokerName,
+            message: `Overnight SENSEX 09:20 auto-login failed (${trigger}): ${emsg}`,
+          },
+        })
+        .catch(() => {});
+      return { success: false, message: emsg, availableMargin: null };
+    }
+  }
+
+  /**
    * Disconnects ONLY Overnight SENSEX 09:20's dedicated Zebu account:
    * - Sets `isConnected = false`, clears `encryptedSession` and `expiresAt`.
    * - If running in LIVE mode, automatically stops Overnight SENSEX 09:20 (`sensex0920Enabled = false`)
