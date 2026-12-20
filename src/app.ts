@@ -395,6 +395,31 @@ export function createApp() {
     res.json(status);
   });
 
+  app.post('/api/broker/credentials', async (req, res, next) => {
+    try {
+      const b = (req.body || {}) as Record<string, unknown>;
+      const result = await zebuSessionService.saveEncryptedCredentials({
+        clientId: String(b.client_id ?? b.clientId ?? ''),
+        vendorCode:
+          b.vendor_code != null || b.vendorCode != null
+            ? String(b.vendor_code ?? b.vendorCode)
+            : undefined,
+        password: b.password != null ? String(b.password) : undefined,
+        apiSecret:
+          b.api_secret != null || b.apiSecret != null
+            ? String(b.api_secret ?? b.apiSecret)
+            : undefined,
+        totpOrSecret:
+          b.totp_secret != null || b.totpOrSecret != null || b.factor2 != null
+            ? String(b.totp_secret ?? b.totpOrSecret ?? b.factor2)
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.post('/api/broker/zebu/connect', async (req, res, next) => {
     try {
       const { clientId, password, totpOrSecret, vendorCode, apiSecret } = req.body || {};

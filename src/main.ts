@@ -7,6 +7,7 @@ import { schedulerService } from './modules/scheduler/scheduler.service';
 import { executionEngine } from './modules/execution/execution.engine';
 import { norenWstpClient, NorenOrderUpdateEvent, NorenTickEvent } from './modules/broker/noren-wstp.client';
 import { zebuSessionService } from './modules/broker/zebu-session.service';
+import { getIstParts, isTradingDay } from './common/time';
 import { realtimeCandleService } from './modules/market-data/realtime-candle.service';
 import { zebuLiveEngine } from './modules/execution/zebu-execution.engine';
 
@@ -69,10 +70,80 @@ async function bootstrap() {
     console.log('[Zebu MYNT] PostgreSQL session auto-restore skipped (database offline or no session).');
   }
 
-  // 1-second IST server clock: flushes rolled candles promptly at :00 & enforces 06:00 AM IST expiry
+  // 1-second IST server clock: flushes rolled candles promptly at :00, enforces 06:00 AM IST expiry,
+  // and runs 08:45 AM IST automatic QuickAuth login + 5-minute failure retry loop (08:50 -> 15:55 IST)
+  let lastAutoLoginSlotKey: string | null = null;
+  let autoLoginPendingForDate: string | null = null;
+  let autoLoginRunning = false;
+
+  const runAutoLogin = async (tradingDate: string, trigger: string) => {
+    if (autoLoginRunning) return;
+    autoLoginRunning = true;
+    try {
+      const res = await zebuSessionService.autoLoginFromSavedCredentials(trigger);
+      if (res.success) {
+        autoLoginPendingForDate = null;
+        await zebuLiveEngine.hydrateCacheFromDb().catch(() => {});
+        const openPositions = await zebuLiveEngine.getLiveOpenPositionsFromDb().catch(() => []);
+        if (openPositions.length > 0) {
+          const rows = await import('./database/prisma').then((m) =>
+            m.prisma.position.findMany({
+              where: { status: 'OPEN', mode: 'LIVE' },
+              select: { exchange: true, token: true },
+            })
+          ).catch(() => []);
+          const keys = rows.map((r) => `${r.exchange}|${r.token}`);
+          if (keys.length > 0) {
+            await norenWstpClient.subscribeTokens(keys).catch(() => {});
+          }
+        }
+        await realtimeCandleService.backfillTodayFromTpSeries().catch(() => {});
+        const status = await zebuSessionService.getStatus();
+        wsHub.broadcast('broker:status', status);
+      } else {
+        autoLoginPendingForDate = tradingDate;
+      }
+    } finally {
+      autoLoginRunning = false;
+    }
+  };
+
   const serverClock = setInterval(() => {
     realtimeCandleService.flushCompletedCandleIfMinuteRolled();
     void zebuSessionService.enforceExpiryIfNeeded().catch(() => {});
+
+    const ist = getIstParts();
+    if (!isTradingDay(ist.dateStr)) return;
+
+    const slotKey = `${ist.dateStr}:${ist.hhmm}`;
+    const minuteOfDay = ist.hours * 60 + ist.minutes;
+
+    // Primary automatic login at 08:45 AM IST sharp
+    if (ist.hours === 8 && ist.minutes === 45 && lastAutoLoginSlotKey !== slotKey) {
+      lastAutoLoginSlotKey = slotKey;
+      autoLoginPendingForDate = ist.dateStr;
+      void runAutoLogin(ist.dateStr, 'IST_08:45');
+      return;
+    }
+
+    // Automatic 5-minute retry loop on failure from 08:50 to 15:55 IST
+    if (
+      autoLoginPendingForDate === ist.dateStr &&
+      minuteOfDay >= 8 * 60 + 50 &&
+      minuteOfDay <= 15 * 60 + 55 &&
+      ist.minutes % 5 === 0 &&
+      lastAutoLoginSlotKey !== slotKey
+    ) {
+      lastAutoLoginSlotKey = slotKey;
+      void (async () => {
+        const st = await zebuSessionService.getStatus();
+        if (st.connected) {
+          autoLoginPendingForDate = null;
+          return;
+        }
+        await runAutoLogin(ist.dateStr, `IST_RETRY_${ist.hhmm}`);
+      })();
+    }
   }, 1000);
 
   // 30-second read-only shared TTS session rotation check (handles 06:00 AM IST daily token refresh)

@@ -74,6 +74,229 @@ export class ZebuSessionService {
     });
   }
 
+  public async saveEncryptedCredentials(input: {
+    clientId: string;
+    vendorCode?: string;
+    password?: string;
+    apiSecret?: string;
+    totpOrSecret?: string;
+  }): Promise<{ saved: boolean; clientId: string; hasTotpSecret: boolean }> {
+    const clientId = (input.clientId || '').trim();
+    if (!clientId) {
+      throw new Error('clientId is required to save Zebu MYNT credentials.');
+    }
+
+    const latest = await this.getLatestAccount();
+    const isSameClient = latest && latest.clientId.trim().toUpperCase() === clientId.toUpperCase();
+
+    const rawTotp = (input.totpOrSecret || '').trim();
+    // Only save encryptedTotpSecret when input is a Base32 secret, NEVER a one-time 6-digit OTP
+    const newEncryptedTotp =
+      rawTotp && !/^\d{6}$/.test(rawTotp) ? fernetEncrypt(rawTotp) : undefined;
+    const newEncryptedPassword =
+      input.password && input.password.length > 0 ? fernetEncrypt(input.password) : undefined;
+    const newEncryptedApiSecret =
+      input.apiSecret && input.apiSecret.length > 0 ? fernetEncrypt(input.apiSecret) : undefined;
+    const vendorCode = (input.vendorCode || latest?.vendorCode || clientId).trim();
+
+    if (isSameClient && latest) {
+      const updated = await prisma.brokerAccount.update({
+        where: { id: latest.id },
+        data: {
+          clientId,
+          vendorCode,
+          ...(newEncryptedPassword ? { encryptedPassword: newEncryptedPassword } : {}),
+          ...(newEncryptedApiSecret ? { encryptedApiSecret: newEncryptedApiSecret } : {}),
+          ...(newEncryptedTotp ? { encryptedTotpSecret: newEncryptedTotp } : {}),
+        },
+      });
+      this.activeAccountId = updated.id;
+      return {
+        saved: true,
+        clientId: updated.clientId,
+        hasTotpSecret: Boolean(updated.encryptedTotpSecret),
+      };
+    }
+
+    if (!newEncryptedPassword || !newEncryptedApiSecret) {
+      throw new Error('password and apiSecret are required when saving a new Zebu MYNT account.');
+    }
+
+    const created = await prisma.brokerAccount.create({
+      data: {
+        brokerName: 'ZEBU_MYNT',
+        clientId,
+        vendorCode,
+        encryptedPassword: newEncryptedPassword,
+        encryptedApiSecret: newEncryptedApiSecret,
+        encryptedTotpSecret: newEncryptedTotp ?? null,
+        isConnected: false,
+        wsConnected: false,
+      },
+    });
+    this.activeAccountId = created.id;
+    return {
+      saved: true,
+      clientId: created.clientId,
+      hasTotpSecret: Boolean(created.encryptedTotpSecret),
+    };
+  }
+
+  /**
+   * Automatic morning QuickAuth login using Fernet-encrypted credentials from PostgreSQL.
+   * - Reuses fresh shared TTS session if already active & valid (prevents bumping read-only TTS).
+   * - Otherwise authenticates directly via QuickAuth with decrypted password, apiSecret & Base32 TOTP.
+   * - Fetches /Limits, reconnects NorenWSTP, and logs under category AUTO_LOGIN.
+   */
+  public async autoLoginFromSavedCredentials(trigger: string): Promise<{
+    success: boolean;
+    message: string;
+    availableMargin: number | null;
+  }> {
+    const account = await this.getLatestAccount();
+    if (!account) {
+      return { success: false, message: 'No saved Zebu MYNT account in broker_accounts.', availableMargin: null };
+    }
+
+    const now = new Date();
+    // If already connected with an unexpired session, just refresh /Limits + ensure WS is up
+    if (
+      this.rest.isAuthenticated() &&
+      this.activeExpiresAt &&
+      now < this.activeExpiresAt
+    ) {
+      try {
+        const limits = await this.rest.getLimits();
+        await prisma.brokerAccount.update({
+          where: { id: account.id },
+          data: {
+            lastMarginCash: limits.cash.toFixed(4),
+            lastMarginAvailable: limits.availableMargin.toFixed(4),
+            lastError: null,
+          },
+        });
+        if (!this.ws.isConnected() && this.rest.getSession()) {
+          this.ws.connect(this.rest.getSession()!);
+        }
+        return {
+          success: true,
+          message: `Already connected (${trigger})`,
+          availableMargin: limits.availableMargin.toNumber(),
+        };
+      } catch {
+        // Token expired/invalid on Zebu side — proceed to fresh login below
+      }
+    }
+
+    try {
+      // 1. Check if read-only TTS already holds a live valid session for this clientId
+      const shared = await ttsSharedSessionService.fetchActiveSession(account.clientId.trim());
+      let session: ZebuSession | null = null;
+      if (shared && shared.expiresAt && now < shared.expiresAt) {
+        this.rest.setSession(shared.session);
+        try {
+          await this.rest.getLimits();
+          session = shared.session;
+        } catch {
+          session = null;
+        }
+      }
+
+      // 2. Otherwise run full QuickAuth directly from Fernet-encrypted PostgreSQL credentials
+      if (!session) {
+        if (!account.encryptedTotpSecret) {
+          throw new Error('Encrypted Base32 TOTP secret not saved in broker_accounts.');
+        }
+        const password = fernetDecrypt(account.encryptedPassword);
+        const apiSecret = fernetDecrypt(account.encryptedApiSecret);
+        const totpSecret = fernetDecrypt(account.encryptedTotpSecret);
+        if (password === 'SHARED_TTS_SESSION' || apiSecret === 'SHARED_TTS_SESSION') {
+          throw new Error('Real Zebu password/API secret not saved yet via /api/broker/credentials.');
+        }
+        session = await this.rest.quickAuth({
+          clientId: account.clientId.trim(),
+          password,
+          vendorCode: account.vendorCode.trim(),
+          apiSecret,
+          totpOrSecret: totpSecret,
+          imei: 'abc1234',
+        });
+      }
+
+      const expiresAt = computeNext0600IstUtc(now);
+      const encryptedSession = fernetEncrypt(JSON.stringify(session));
+
+      let limits: ZebuMarginLimits | null = null;
+      try {
+        limits = await this.rest.getLimits();
+      } catch {
+        limits = null;
+      }
+
+      await prisma.brokerAccount.update({
+        where: { id: account.id },
+        data: {
+          encryptedSession,
+          isConnected: true,
+          lastLoginAt: now,
+          expiresAt,
+          lastMarginCash: limits ? limits.cash.toFixed(4) : account.lastMarginCash,
+          lastMarginAvailable: limits ? limits.availableMargin.toFixed(4) : account.lastMarginAvailable,
+          lastError: null,
+        },
+      });
+
+      this.activeAccountId = account.id;
+      this.activeExpiresAt = expiresAt;
+      this.ws.connect(session);
+
+      await prisma.executionLog
+        .create({
+          data: {
+            level: 'INFO',
+            category: 'AUTO_LOGIN',
+            action: `AUTO_LOGIN_SUCCESS_${trigger}`,
+            entityType: 'BrokerAccount',
+            entityId: String(account.id),
+            message: `Auto-login succeeded (${trigger}) for ${account.clientId}`,
+            details: {
+              trigger,
+              expiresAtUtc: expiresAt.toISOString(),
+              availableMargin: limits ? limits.availableMargin.toFixed(4) : null,
+            },
+          },
+        })
+        .catch(() => {});
+
+      return {
+        success: true,
+        message: `Auto-login succeeded (${trigger})`,
+        availableMargin: limits ? limits.availableMargin.toNumber() : null,
+      };
+    } catch (err) {
+      const emsg = (err as Error).message;
+      await prisma.brokerAccount
+        .update({
+          where: { id: account.id },
+          data: { lastError: `Auto-login (${trigger}): ${emsg}` },
+        })
+        .catch(() => {});
+      await prisma.executionLog
+        .create({
+          data: {
+            level: 'ERROR',
+            category: 'AUTO_LOGIN',
+            action: `AUTO_LOGIN_FAILED_${trigger}`,
+            entityType: 'BrokerAccount',
+            entityId: String(account.id),
+            message: `Auto-login failed (${trigger}): ${emsg}`,
+          },
+        })
+        .catch(() => {});
+      return { success: false, message: emsg, availableMargin: null };
+    }
+  }
+
   /**
    * Syncs the active susertoken from read-only TTS (`tts_db.broker_sessions`)
    * without calling QuickAuth (prevents session-key collisions).
