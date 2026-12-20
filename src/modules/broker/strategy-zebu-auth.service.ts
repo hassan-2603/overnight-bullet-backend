@@ -22,6 +22,8 @@ export interface StrategyBrokerStateDTO {
   available_margin: number | null;
   enabled: boolean;
   allocation_pct: number;
+  sizing_mode: 'COMPOUNDING' | 'FIXED_PREMIUM';
+  starting_capital: number;
   last_error: string | null;
 }
 
@@ -416,13 +418,13 @@ export class StrategyZebuAuthService {
   }
 
   /**
-   * Fetches live /Limits strictly from this strategy's dedicated Zebu session.
+   * Fetches live /Limits strictly from this strategy's dedicated Zebu session (without throwing on ₹0).
    */
-  public async verifyLiveAvailableMargin(): Promise<ZebuMarginLimits> {
+  public async refreshLiveLimits(): Promise<ZebuMarginLimits> {
     const session = await this.getActiveSession();
     if (!session) {
       throw new Error(
-        'Connect a dedicated Zebu MYNT account inside Overnight SENSEX 09:20 before starting LIVE mode.'
+        'Connect a dedicated Zebu MYNT account inside Overnight SENSEX 09:20 first.'
       );
     }
     const limits = await this.rest.getLimits();
@@ -434,10 +436,19 @@ export class StrategyZebuAuthService {
           data: {
             lastMarginCash: limits.cash.toFixed(4),
             lastMarginAvailable: limits.availableMargin.toFixed(4),
+            lastError: null,
           },
         })
         .catch(() => {});
     }
+    return limits;
+  }
+
+  /**
+   * Fetches live /Limits strictly from this strategy's dedicated Zebu session (enforces > ₹0 guard).
+   */
+  public async verifyLiveAvailableMargin(): Promise<ZebuMarginLimits> {
+    const limits = await this.refreshLiveLimits();
     if (limits.availableMargin.lte(0)) {
       throw new Error(
         `Overnight SENSEX 09:20 margin guard: availableMargin is ₹${limits.availableMargin.toFixed(2)} (<= ₹0).`
@@ -492,6 +503,8 @@ export class StrategyZebuAuthService {
             : null,
         enabled: settings.sensex0920Enabled ?? true,
         allocation_pct: settings.sensex0920AllocationPct ?? 0,
+        sizing_mode: settings.sensex0920SizingMode ?? 'COMPOUNDING',
+        starting_capital: settings.sensex0920StartingCapital ?? 0,
         last_error: connected ? null : rec?.lastError ?? null,
       };
     } catch (err) {
@@ -503,6 +516,8 @@ export class StrategyZebuAuthService {
         available_margin: null,
         enabled: settings.sensex0920Enabled ?? true,
         allocation_pct: settings.sensex0920AllocationPct ?? 0,
+        sizing_mode: settings.sensex0920SizingMode ?? 'COMPOUNDING',
+        starting_capital: settings.sensex0920StartingCapital ?? 0,
         last_error: (err as Error).message,
       };
     }

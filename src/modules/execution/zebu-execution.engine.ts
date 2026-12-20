@@ -1147,13 +1147,22 @@ export class ZebuLiveExecutionEngine {
       return { executed: false, reason: `Invalid live option quote (₹${quote.lp.toFixed(2)}) for ${contract.tsym}` };
     }
 
-    // 7. Rule 7: Calculate affordable lots using +2% marketable buffer price so all slices fill cleanly without exceeding budget
+    // 7. Rule 7: Calculate affordable lots using +2% marketable buffer price so all slices fill cleanly without exceeding budget.
+    // Overnight SENSEX 09:20 strictly uses its own sizingMode (COMPOUNDING / FIXED_PREMIUM) and its own account's capital/margin!
     const bufferedPremium = roundToTick(quote.lp.mul('1.02'), contract.tickSize);
+    const legSizingMode = isSensex0920
+      ? (settings.sensex0920SizingMode ?? 'COMPOUNDING')
+      : settings.sizingMode;
+    const legStartingCapital = isSensex0920
+      ? settings.sensex0920StartingCapital && settings.sensex0920StartingCapital > 0
+        ? Math.min(settings.sensex0920StartingCapital, effectiveCapital)
+        : effectiveCapital
+      : settings.startingCapital;
     const sizing = calculatePositionSizing({
       currentCapital: effectiveCapital,
-      startingCapital: settings.startingCapital,
+      startingCapital: legStartingCapital,
       allocationPct: allocPct,
-      sizingMode: settings.sizingMode,
+      sizingMode: legSizingMode,
       optionPremium: bufferedPremium.toNumber(),
       lotSize: contract.lotSize,
     });

@@ -21,6 +21,8 @@ export const updateSettingsSchema = z
     niftyAllocationPct: z.number().min(0).max(100),
     sensexAllocationPct: z.number().min(0).max(100),
     sensex0920AllocationPct: z.number().min(0).max(100).optional(),
+    sensex0920SizingMode: z.enum(['COMPOUNDING', 'FIXED_PREMIUM']).optional(),
+    sensex0920StartingCapital: z.number().min(0).max(1_000_000_000).optional(),
     sizingMode: z.enum(['COMPOUNDING', 'FIXED_PREMIUM']),
     tradingMode: z.enum(['PAPER', 'LIVE']).optional(),
     liveTradingConfirmed: z.boolean().optional(),
@@ -52,6 +54,8 @@ export class SettingsService {
     sensexAllocationPct: number;
     sensex0920AllocationPct?: number;
     sensex0920Capital?: number;
+    sensex0920SizingMode?: SizingMode;
+    sensex0920StartingCapital?: number;
     sizingMode: SizingMode;
     niftyEnabled?: boolean;
     sensexEnabled?: boolean;
@@ -98,12 +102,17 @@ export class SettingsService {
       lotSize: state.lotSizes.SENSEX,
     });
 
-    // Overnight SENSEX 09:20 strictly sizes from its own dedicated Zebu account margin
+    // Overnight SENSEX 09:20 strictly sizes from its own dedicated Zebu account margin / fixed capital
+    const s0920SizingMode = currentSettings.sensex0920SizingMode ?? 'COMPOUNDING';
+    const s0920StartCap =
+      currentSettings.sensex0920StartingCapital && currentSettings.sensex0920StartingCapital > 0
+        ? currentSettings.sensex0920StartingCapital
+        : s0920Cap;
     const sensex0920Sizing = calculatePositionSizing({
       currentCapital: s0920Cap,
-      startingCapital: s0920Cap,
+      startingCapital: s0920StartCap,
       allocationPct: sensex0920AllocPct,
-      sizingMode: 'COMPOUNDING',
+      sizingMode: s0920SizingMode,
       optionPremium: sensexSamplePrem,
       lotSize: state.lotSizes.SENSEX,
     });
@@ -249,6 +258,10 @@ export class SettingsService {
       sensexAllocationPct: parsed.sensexAllocationPct,
       sensex0920AllocationPct:
         parsed.sensex0920AllocationPct ?? current.sensex0920AllocationPct ?? 0,
+      sensex0920SizingMode:
+        parsed.sensex0920SizingMode ?? current.sensex0920SizingMode ?? 'COMPOUNDING',
+      sensex0920StartingCapital:
+        parsed.sensex0920StartingCapital ?? current.sensex0920StartingCapital ?? 0,
       sizingMode: parsed.sizingMode,
       niftyEnabled: parsed.niftyEnabled ?? current.niftyEnabled,
       sensexEnabled: parsed.sensexEnabled ?? current.sensexEnabled,
@@ -267,6 +280,10 @@ export class SettingsService {
       sensexAllocationPct: parsed.sensexAllocationPct,
       sensex0920AllocationPct:
         parsed.sensex0920AllocationPct ?? current.sensex0920AllocationPct ?? 0,
+      sensex0920SizingMode:
+        parsed.sensex0920SizingMode ?? current.sensex0920SizingMode ?? 'COMPOUNDING',
+      sensex0920StartingCapital:
+        parsed.sensex0920StartingCapital ?? current.sensex0920StartingCapital ?? 0,
       sizingMode: parsed.sizingMode,
       tradingMode: requestedMode,
       liveTradingConfirmed: requestedMode === 'LIVE' ? Boolean(parsed.liveTradingConfirmed) : false,

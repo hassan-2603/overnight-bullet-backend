@@ -215,6 +215,72 @@ export function createApp() {
     }
   });
 
+  app.get('/api/strategies/overnight-sensex-0920/limits', async (_req, res, next) => {
+    try {
+      const limits = await overnightSensex0920AuthService.refreshLiveLimits();
+      res.json({
+        cash: limits.cash.toNumber(),
+        payin: limits.payin.toNumber(),
+        brkcollamt: limits.brkcollamt.toNumber(),
+        marginused: limits.marginused.toNumber(),
+        availableMargin: limits.availableMargin.toNumber(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/strategies/overnight-sensex-0920/config', async (req, res, next) => {
+    try {
+      const b = (req.body || {}) as Record<string, unknown>;
+      const current = settingsService.getCurrentSettings();
+      const allocPct =
+        b.allocation_pct !== undefined
+          ? Number(b.allocation_pct)
+          : current.sensex0920AllocationPct ?? 0;
+      const sizingMode =
+        b.sizing_mode === 'FIXED_PREMIUM' || b.sizing_mode === 'COMPOUNDING'
+          ? b.sizing_mode
+          : current.sensex0920SizingMode ?? 'COMPOUNDING';
+      const startingCap =
+        b.starting_capital !== undefined
+          ? Number(b.starting_capital)
+          : current.sensex0920StartingCapital ?? 0;
+      const enabled =
+        b.enabled !== undefined ? Boolean(b.enabled) : current.sensex0920Enabled ?? true;
+
+      if (!Number.isFinite(allocPct) || allocPct < 0 || allocPct > 100) {
+        res.status(400).json({ error: 'allocation_pct must be between 0 and 100' });
+        return;
+      }
+      if (!Number.isFinite(startingCap) || startingCap < 0) {
+        res.status(400).json({ error: 'starting_capital must be >= 0' });
+        return;
+      }
+
+      // Enforce dedicated non-colliding account guard when LIVE and allocation > 0
+      if (current.tradingMode === 'LIVE' && enabled && allocPct > 0) {
+        await overnightSensex0920AuthService.assertLiveEligibility({
+          mainActiveUid: zebuMyntClient.getSession()?.uid ?? null,
+          mainStrategiesLive: Boolean(current.niftyEnabled || current.sensexEnabled),
+        });
+      }
+
+      const st = store.getState();
+      st.settings.sensex0920AllocationPct = allocPct;
+      st.settings.sensex0920SizingMode = sizingMode;
+      st.settings.sensex0920StartingCapital = startingCap;
+      st.settings.sensex0920Enabled = enabled;
+      store.persist();
+
+      const updatedState = await overnightSensex0920AuthService.getState();
+      wsHub.broadcast('strategy:sensex0920:auth', updatedState);
+      res.json(updatedState);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Instruments
   app.get('/api/instruments', (_req, res) => {
     res.json(instrumentsService.getInstrumentOverview());

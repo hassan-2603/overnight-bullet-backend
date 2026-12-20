@@ -32,6 +32,8 @@ export interface StrategySettingsDTO {
   niftyAllocationPct: number;
   sensexAllocationPct: number;
   sensex0920AllocationPct?: number;
+  sensex0920SizingMode?: SizingMode;
+  sensex0920StartingCapital?: number;
   sizingMode: SizingMode;
   tradingMode: TradingMode;
   liveTradingConfirmed: boolean;
