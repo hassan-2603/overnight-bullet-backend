@@ -737,8 +737,8 @@ export class ZebuLiveExecutionEngine {
     });
     if (pendingSlices.length === 0) return;
 
-    const mainSlices = pendingSlices.filter((s) => !s.idempotencyKey.startsWith('LIVE_ENTRY:SENSEX_0920:'));
-    const s0920Slices = pendingSlices.filter((s) => s.idempotencyKey.startsWith('LIVE_ENTRY:SENSEX_0920:'));
+    const mainSlices = pendingSlices.filter((s) => !s.idempotencyKey.startsWith('LIVE_ENTRY:SENSEX_0920'));
+    const s0920Slices = pendingSlices.filter((s) => s.idempotencyKey.startsWith('LIVE_ENTRY:SENSEX_0920'));
 
     const obById = new Map<string, ZebuOrderBookEntry>();
     if (mainSlices.length > 0 && this.rest.isAuthenticated()) {
@@ -1029,10 +1029,12 @@ export class ZebuLiveExecutionEngine {
   public async executeLiveEntryForIndex(
     index: IndexSymbol,
     tradingDate: string,
-    exitTimeIst: '09:16' | '09:20' = '09:16'
+    exitTimeIst: '09:16' | '09:20' = '09:16',
+    isItmLeg = false
   ): Promise<{ executed: boolean; reason: string; contractSymbol?: string; lots?: number; qty?: number }> {
     const settings = store.getState().settings;
     const isSensex0920 = index === 'SENSEX' && exitTimeIst === '09:20';
+    const legLabel = isSensex0920 ? (isItmLeg ? 'SENSEX 09:20 ITM' : 'SENSEX 09:20 ATM') : index;
     const enabled = isSensex0920
       ? (settings.sensex0920Enabled ?? true)
       : index === 'NIFTY'
@@ -1041,19 +1043,21 @@ export class ZebuLiveExecutionEngine {
     if (!enabled) {
       return {
         executed: false,
-        reason: `${isSensex0920 ? 'SENSEX 09:20' : index} disabled in settings`,
+        reason: `${legLabel} disabled in settings`,
       };
     }
 
-    const allocPct = isSensex0920
+    // Split Overnight SENSEX 09:20 equally (50% ATM + 50% 1-strike ITM)
+    const rawAllocPct = isSensex0920
       ? (settings.sensex0920AllocationPct ?? 0)
       : index === 'NIFTY'
       ? settings.niftyAllocationPct
       : settings.sensexAllocationPct;
+    const allocPct = isSensex0920 ? rawAllocPct / 2 : rawAllocPct;
     if (allocPct <= 0) {
       return {
         executed: false,
-        reason: `${isSensex0920 ? 'SENSEX 09:20' : index} allocation is 0%`,
+        reason: `${legLabel} allocation is 0%`,
       };
     }
 
@@ -1073,18 +1077,30 @@ export class ZebuLiveExecutionEngine {
       return { executed: false, reason: 'Zebu MYNT session is not connected' };
     }
 
-    // Prevent duplicate open/closing position for this specific index + exitTimeIst leg
-    const existing = await prisma.position.findFirst({
-      where: {
-        index,
-        exitTimeIst,
-        status: { in: ['OPEN', 'CLOSING'] },
-      },
-    });
+    // Prevent duplicate open/closing position for this specific leg (ATM & ITM legs never block each other)
+    const keyPrefix = isSensex0920
+      ? isItmLeg
+        ? `LIVE_ENTRY:SENSEX_0920_ITM:${tradingDate}:`
+        : `LIVE_ENTRY:SENSEX_0920:${tradingDate}:`
+      : null;
+    const existing = isSensex0920
+      ? await prisma.position.findFirst({
+          where: {
+            idempotencyKey: { startsWith: keyPrefix! },
+            status: { in: ['OPEN', 'CLOSING'] },
+          },
+        })
+      : await prisma.position.findFirst({
+          where: {
+            index,
+            exitTimeIst,
+            status: { in: ['OPEN', 'CLOSING'] },
+          },
+        });
     if (existing) {
       return {
         executed: false,
-        reason: `Active ${existing.status} position already exists for ${isSensex0920 ? 'SENSEX 09:20' : index} (${existing.contractSymbol})`,
+        reason: `Active ${existing.status} position already exists for ${legLabel} (${existing.contractSymbol})`,
       };
     }
 
@@ -1092,8 +1108,10 @@ export class ZebuLiveExecutionEngine {
     const limits = isSensex0920
       ? await this.sensex0920Auth.verifyLiveAvailableMargin()
       : await zebuSessionService.verifyLiveAvailableMargin(tradingDate);
+    // For split 09:20 ATM+ITM legs, base % on gross account equity (cash+payin+collateral) so Leg 2 (ITM) gets the exact same ₹ allocation as Leg 1 (ATM), capped by live availableMargin
+    const s0920GrossEquity = limits.cash.plus(limits.payin).plus(limits.brkcollamt);
     const effectiveCapital = isSensex0920
-      ? limits.availableMargin.toNumber()
+      ? (s0920GrossEquity.gt(0) ? s0920GrossEquity : limits.availableMargin).toNumber()
       : Decimal.min(d(settings.totalCapital), limits.availableMargin).toNumber();
     if (effectiveCapital <= 0) {
       return { executed: false, reason: 'Effective trading capital is ₹0' };
@@ -1122,10 +1140,16 @@ export class ZebuLiveExecutionEngine {
       return { executed: false, reason: `15:19 close unavailable for ${index} on ${tradingDate}` };
     }
 
-    // 4. Rule 2 (CE/PE) & Rule 3 (ATM 50/100)
+    // 4. Rule 2 (CE/PE) & Rule 3 (ATM 50/100; 1-strike ITM when isItmLeg=true: CE -> ATM - step, PE -> ATM + step)
     const optionType = evaluateSignalDirection(open0915.toNumber(), close1519.toNumber());
     const strikeStep = index === 'NIFTY' ? settings.niftyStrikeStep : settings.sensexStrikeStep;
-    const atmStrike = calculateAtmStrike(index, close1519.toNumber(), strikeStep);
+    const baseAtmStrike = calculateAtmStrike(index, close1519.toNumber(), strikeStep);
+    const atmStrike =
+      isSensex0920 && isItmLeg
+        ? optionType === 'CE'
+          ? baseAtmStrike - strikeStep
+          : baseAtmStrike + strikeStep
+        : baseAtmStrike;
 
     // 5. Rule 4: Resolve exact live contract & official lotSize / freezeQty
     const contract = await execClient.resolveOptionContract({
@@ -1184,7 +1208,9 @@ export class ZebuLiveExecutionEngine {
     });
 
     const baseKey = isSensex0920
-      ? `LIVE_ENTRY:SENSEX_0920:${tradingDate}:${contract.tsym}`
+      ? isItmLeg
+        ? `LIVE_ENTRY:SENSEX_0920_ITM:${tradingDate}:${contract.tsym}`
+        : `LIVE_ENTRY:SENSEX_0920:${tradingDate}:${contract.tsym}`
       : `LIVE_ENTRY:${index}:${tradingDate}:${contract.tsym}`;
     const slices = buildFreezeSlices({
       index,

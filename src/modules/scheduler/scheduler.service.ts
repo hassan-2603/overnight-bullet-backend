@@ -119,14 +119,20 @@ export class SchedulerService {
         const mode = store.getState().settings.tradingMode;
 
         if (mode === 'LIVE') {
-          // Run NIFTY (09:16) and SENSEX (09:16 -> 09:20) independently without TradingSession upsert races
+          // Run NIFTY (09:16) and SENSEX (09:16 -> 09:20 ATM -> 09:20 1-strike ITM) independently
           const runLeg = async (
             index: IndexSymbol,
             exitTimeIst: '09:16' | '09:20',
-            jobName: string
+            jobName: string,
+            isItmLeg = false
           ) => {
             try {
-              const res = await zebuLiveEngine.executeLiveEntryForIndex(index, ist.dateStr, exitTimeIst);
+              const res = await zebuLiveEngine.executeLiveEntryForIndex(
+                index,
+                ist.dateStr,
+                exitTimeIst,
+                isItmLeg
+              );
               store.addSchedulerRecord({
                 jobName,
                 index,
@@ -146,10 +152,11 @@ export class SchedulerService {
           };
 
           await Promise.all([
-            runLeg('NIFTY', '09:16', 'DAILY_SIGNAL_1520'),
+            runLeg('NIFTY', '09:16', 'DAILY_SIGNAL_1520', false),
             (async () => {
-              await runLeg('SENSEX', '09:16', 'DAILY_SIGNAL_1520');
-              await runLeg('SENSEX', '09:20', 'DAILY_SIGNAL_1520_SENSEX_0920');
+              await runLeg('SENSEX', '09:16', 'DAILY_SIGNAL_1520', false);
+              await runLeg('SENSEX', '09:20', 'DAILY_SIGNAL_1520_SENSEX_0920_ATM', false);
+              await runLeg('SENSEX', '09:20', 'DAILY_SIGNAL_1520_SENSEX_0920_ITM', true);
             })(),
           ]);
           return;
