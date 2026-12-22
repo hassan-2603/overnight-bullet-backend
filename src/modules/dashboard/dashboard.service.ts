@@ -45,7 +45,9 @@ export class DashboardService {
 
     const buildIndexStatus = (index: IndexSymbol): IndexEngineStatus => {
       const rt = state.engineStates[index];
-      const pos = openPositions.find((p) => p.index === index) || null;
+      const pos =
+        openPositions.find((p) => p.index === index && (p.exitTimeIst || '09:16') === '09:16') ||
+        null;
       const allocAmt = index === 'NIFTY' ? niftyAllocAmt : sensexAllocAmt;
       const allocPct =
         index === 'NIFTY' ? settings.niftyAllocationPct : settings.sensexAllocationPct;
