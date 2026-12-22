@@ -98,10 +98,33 @@ export class DashboardService {
       openPositions.reduce((s, p) => s + p.unrealizedPnl, 0).toFixed(2)
     );
 
-    // Strictly real executed trades only (NEVER historical report trades)
-    const executedTrades = state.liveTrades.filter(
-      (t) => t.executionSource === 'LIVE' || t.executionSource === 'PAPER'
-    );
+    // Strictly real executed trades only (PostgreSQL + in-memory, NEVER historical report trades)
+    let dbExecuted: Array<{ id: string; exitDate: string; netPnl: number }> = [];
+    try {
+      const rows = await prisma.tradeRecord.findMany({
+        where: { executionSource: { in: ['LIVE', 'PAPER'] } },
+        select: { id: true, exitDate: true, netPnl: true },
+      });
+      dbExecuted = rows.map((r) => ({
+        id: r.id,
+        exitDate: r.exitDate,
+        netPnl: Number(r.netPnl),
+      }));
+    } catch {
+      dbExecuted = [];
+    }
+
+    const seenTradeIds = new Set(dbExecuted.map((t) => t.id));
+    const executedTrades = [
+      ...dbExecuted,
+      ...state.liveTrades
+        .filter(
+          (t) =>
+            (t.executionSource === 'LIVE' || t.executionSource === 'PAPER') &&
+            !seenTradeIds.has(t.id)
+        )
+        .map((t) => ({ id: t.id, exitDate: t.exitDate, netPnl: t.netPnl })),
+    ];
     const executedNetPnl = Number(
       executedTrades.reduce((s, t) => s + t.netPnl, 0).toFixed(2)
     );
@@ -109,6 +132,11 @@ export class DashboardService {
     const winRatePct = executedTrades.length
       ? Number(((executedWins / executedTrades.length) * 100).toFixed(2))
       : 0;
+
+    const todayTrades = executedTrades.filter((t) => t.exitDate === ist.dateStr);
+    const todayNetPnl = Number(
+      todayTrades.reduce((s, t) => s + t.netPnl, 0).toFixed(2)
+    );
 
     return {
       tradingMode: settings.tradingMode,
@@ -132,6 +160,8 @@ export class DashboardService {
         unrealizedPnl,
         completedTrades: executedTrades.length,
         totalNetPnl: executedNetPnl,
+        todayTradesCount: todayTrades.length,
+        todayNetPnl,
         winRatePct,
         currentEquity: Number((liveMargin + unrealizedPnl).toFixed(2)),
       },
@@ -222,7 +252,7 @@ export class DashboardService {
       ),
     ];
     const filtered = month
-      ? realTrades.filter((t) => t.tradingDate.startsWith(month) || t.exitDate.startsWith(month))
+      ? realTrades.filter((t) => (t.exitDate || t.tradingDate).startsWith(month))
       : realTrades;
 
     const byDate = new Map<
@@ -240,7 +270,7 @@ export class DashboardService {
     >();
 
     for (const t of filtered) {
-      const key = t.tradingDate;
+      const key = t.exitDate || t.tradingDate;
       const entry = byDate.get(key) || {
         date: key,
         tradesCount: 0,

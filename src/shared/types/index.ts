@@ -278,6 +278,8 @@ export interface DashboardSummaryDTO {
     unrealizedPnl: number;
     completedTrades: number;
     totalNetPnl: number;
+    todayTradesCount?: number;
+    todayNetPnl?: number;
     winRatePct: number;
     currentEquity: number;
   };
