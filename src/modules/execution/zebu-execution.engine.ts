@@ -963,7 +963,10 @@ export class ZebuLiveExecutionEngine {
           exitTimeIst: ist.hhmm,
           dayOpenPrice: dbPos.dayOpenPrice,
           indexSpotPrice: dbPos.indexSpotPrice,
-          optionContract: pos.contractSymbol,
+          optionContract:
+            (pos.exitTimeIst || dbPos.exitTimeIst) === '09:20'
+              ? `${pos.contractSymbol} (09:20)`
+              : pos.contractSymbol,
           optionType: pos.optionType,
           strike: pos.strike,
           buyingPremium: pos.entryPremium.toFixed(4),
