@@ -951,6 +951,24 @@ export class ZebuLiveExecutionEngine {
       const cfg = await tx.tradingConfig.findFirst({ orderBy: { version: 'desc' } });
       const prevCap = cfg ? d(cfg.totalCapital) : new Decimal(1_000_000);
       const nextCap = prevCap.plus(pnl.netPnl);
+      const execSource = dbPos.mode === 'LIVE' ? 'LIVE' : 'PAPER';
+
+      let contractLabel =
+        (pos.exitTimeIst || dbPos.exitTimeIst) === '09:20'
+          ? `${pos.contractSymbol} (09:20)`
+          : pos.contractSymbol;
+      const existingSameKey = await tx.tradeRecord.findFirst({
+        where: {
+          index: pos.index,
+          tradingDate: pos.entryDate,
+          optionContract: contractLabel,
+          executionSource: execSource,
+        },
+        select: { id: true },
+      });
+      if (existingSameKey) {
+        contractLabel = `${contractLabel} #${pos.id.slice(-4)}`;
+      }
 
       await tx.tradeRecord.create({
         data: {
@@ -963,10 +981,7 @@ export class ZebuLiveExecutionEngine {
           exitTimeIst: ist.hhmm,
           dayOpenPrice: dbPos.dayOpenPrice,
           indexSpotPrice: dbPos.indexSpotPrice,
-          optionContract:
-            (pos.exitTimeIst || dbPos.exitTimeIst) === '09:20'
-              ? `${pos.contractSymbol} (09:20)`
-              : pos.contractSymbol,
+          optionContract: contractLabel,
           optionType: pos.optionType,
           strike: pos.strike,
           buyingPremium: pos.entryPremium.toFixed(4),
@@ -986,7 +1001,7 @@ export class ZebuLiveExecutionEngine {
           netPnl: new Decimal(pnl.netPnl).toFixed(4),
           returnPct: new Decimal(pnl.returnPct).toFixed(4),
           capitalAfterTrade: nextCap.toFixed(4),
-          executionSource: dbPos.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+          executionSource: execSource,
         },
       });
 
