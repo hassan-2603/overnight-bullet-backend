@@ -225,20 +225,8 @@ export class NorenWstpClient extends EventEmitter {
   private startKeepalive(): void {
     this.clearKeepaliveTimers();
 
-    // Ping every 20s with 10s pong timeout
-    this.pingTimer = setInterval(() => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-      try {
-        this.ws.ping();
-        this.pongTimeout = setTimeout(() => {
-          this.ws?.terminate();
-        }, 10_000);
-      } catch {
-        this.ws?.terminate();
-      }
-    }, 20_000);
-
-    // Send {"t":"h"} every 15s of inactivity
+    // NorenWSTP uses JSON {"t":"h"} heartbeats (Zebu's WS server does not reliably answer raw RFC 6455 ping frames).
+    // Sending {"t":"h"} every 15s of inactivity keeps the connection alive without false pong-timeout disconnects.
     this.heartbeatTimer = setInterval(() => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
       if (Date.now() - this.lastActivityMs >= 15_000) {
@@ -246,7 +234,7 @@ export class NorenWstpClient extends EventEmitter {
           this.ws.send(JSON.stringify({ t: 'h' }));
           this.lastActivityMs = Date.now();
         } catch {
-          // ignore
+          this.ws?.terminate();
         }
       }
     }, 5_000);
