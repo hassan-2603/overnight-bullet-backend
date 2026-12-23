@@ -99,16 +99,17 @@ export class DashboardService {
     );
 
     // Strictly real executed trades only (PostgreSQL + in-memory, NEVER historical report trades)
-    let dbExecuted: Array<{ id: string; exitDate: string; netPnl: number }> = [];
+    // Uses grossPnl (exact (sell - buy) * qty, zero broker/statutory charge deduction)
+    let dbExecuted: Array<{ id: string; exitDate: string; grossPnl: number }> = [];
     try {
       const rows = await prisma.tradeRecord.findMany({
         where: { executionSource: { in: ['LIVE', 'PAPER'] } },
-        select: { id: true, exitDate: true, netPnl: true },
+        select: { id: true, exitDate: true, grossPnl: true },
       });
       dbExecuted = rows.map((r) => ({
         id: r.id,
         exitDate: r.exitDate,
-        netPnl: Number(r.netPnl),
+        grossPnl: Number(r.grossPnl),
       }));
     } catch {
       dbExecuted = [];
@@ -123,19 +124,19 @@ export class DashboardService {
             (t.executionSource === 'LIVE' || t.executionSource === 'PAPER') &&
             !seenTradeIds.has(t.id)
         )
-        .map((t) => ({ id: t.id, exitDate: t.exitDate, netPnl: t.netPnl })),
+        .map((t) => ({ id: t.id, exitDate: t.exitDate, grossPnl: t.grossPnl })),
     ];
     const executedNetPnl = Number(
-      executedTrades.reduce((s, t) => s + t.netPnl, 0).toFixed(2)
+      executedTrades.reduce((s, t) => s + t.grossPnl, 0).toFixed(2)
     );
-    const executedWins = executedTrades.filter((t) => t.netPnl > 0).length;
+    const executedWins = executedTrades.filter((t) => t.grossPnl > 0).length;
     const winRatePct = executedTrades.length
       ? Number(((executedWins / executedTrades.length) * 100).toFixed(2))
       : 0;
 
     const todayTrades = executedTrades.filter((t) => t.exitDate === ist.dateStr);
     const todayNetPnl = Number(
-      todayTrades.reduce((s, t) => s + t.netPnl, 0).toFixed(2)
+      todayTrades.reduce((s, t) => s + t.grossPnl, 0).toFixed(2)
     );
 
     return {
